@@ -183,12 +183,50 @@ class TransformerSettings(StrictModel):
         return self
 
 class CrossAttentionSettings(StrictModel):
+    """Attention parameters for one matching level."""
     level: int = Field(ge=0)
     num_heads: int = Field(default=8, gt=0)
     downsample: int = Field(default=1, ge=1)
     token_budget: int = Field(default=36, ge=1)
     dropout: float = Field(default=0.0, ge=0.0, le=1.0)
     initial_gate: float = Field(default=0.01, allow_inf_nan=False)
+
+
+class CrossAttentionConfig(StrictModel):
+    """Legend scales shared by the enabled matching levels."""
+    hatch_scales: list[Annotated[float, Field(gt=0, allow_inf_nan=False)]] = Field(
+        default_factory=lambda: [1.0], min_length=1
+    )
+    levels: list[CrossAttentionSettings] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_scales(self) -> "CrossAttentionConfig":
+        if len(set(self.hatch_scales)) != len(self.hatch_scales):
+            raise ValueError("cross_attention.hatch_scales must be distinct")
+        if self.hatch_scales != [1.0] and not self.levels:
+            raise ValueError("cross_attention.hatch_scales other than [1.0] require cross_attention.levels")
+        return self
+
+
+def _normalize_cross_attention(settings: dict) -> dict:
+    """Move legacy fields without filling defaults, so partial overrides can inherit."""
+    attention = settings.get("cross_attention", {})
+    if isinstance(attention, (list, tuple)):
+        attention = {"levels": attention}
+    elif "hatch_scales" not in settings:
+        return settings
+    result = dict(settings)
+    if "hatch_scales" in result:
+        if isinstance(attention, CrossAttentionConfig):
+            attention = attention.model_dump(exclude_unset=True)
+        if not isinstance(attention, dict):
+            raise ValueError("cross_attention must be a mapping or a list of levels")
+        scales = result.pop("hatch_scales")
+        if "hatch_scales" in attention and scales != attention["hatch_scales"]:
+            raise ValueError("Conflicting model.hatch_scales and model.cross_attention.hatch_scales")
+        attention = {**attention, "hatch_scales": scales}
+    result["cross_attention"] = attention
+    return result
 
 
 class PixelCorrelationSettings(StrictModel):
@@ -202,9 +240,6 @@ class ModelSettings(StrictModel):
     drawing_channels: list[int] = Field(default_factory=lambda: [32, 64, 128])
     hatch_channels: list[int] = Field(default_factory=lambda: [32, 64, 128])
     hatch_pool_sizes: list[int] = Field(default_factory=lambda: [2, 4, 6])
-    hatch_scales: list[Annotated[float, Field(gt=0, allow_inf_nan=False)]] = Field(
-        default_factory=lambda: [1.0], min_length=1
-    )
     lightweight_matching_levels: list[int] = Field(default_factory=list)
     match_dims: list[int] = Field(default_factory=lambda: [64, 128, 256])
     match_feature_dims: list[int] = Field(default_factory=lambda: [8, 16, 32])
@@ -221,18 +256,39 @@ class ModelSettings(StrictModel):
 
     transformers: list[TransformerSettings] = Field(default_factory=list)
     hatch_transformers: list[TransformerSettings] = Field(default_factory=list)
-    cross_attention: list[CrossAttentionSettings] = Field(default_factory=list)
+    cross_attention: CrossAttentionConfig = Field(default_factory=CrossAttentionConfig)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "cross_attention" and not isinstance(value, CrossAttentionConfig):
+            # Existing Python callers can assign a list of levels after loading a config.
+            if isinstance(value, (list, tuple)):
+                value = {"levels": value, "hatch_scales": self.cross_attention.hatch_scales}
+            value = CrossAttentionConfig.model_validate(value)
+        super().__setattr__(name, value)
+
+    def with_overrides(self, overrides: dict) -> "ModelSettings":
+        overrides = _normalize_cross_attention(overrides)
+        attention = overrides.get("cross_attention")
+        if isinstance(attention, dict):
+            # Scales and levels can still be overridden independently through HatchFinder kwargs.
+            overrides = {
+                **overrides, "cross_attention": {**self.cross_attention.model_dump(), **attention},
+            }
+        return type(self).model_validate({**self.model_dump(), **overrides})
 
     def drawing_match_dim(self, level: int) -> int:
-        if level in self.lightweight_matching_levels and all(a.level != level for a in self.cross_attention):
+        if level in self.lightweight_matching_levels and all(a.level != level for a in self.cross_attention.levels):
             return self.match_feature_dims[level]
         return self.match_dims[level]
 
     @model_validator(mode="before")
     @classmethod
-    def supply_legacy_match_gate_defaults(cls, data: object) -> object:
+    def normalize_legacy_settings(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        data = _normalize_cross_attention(data)
         # Older configs omit gate initialization values
-        if isinstance(data, dict) and "match_gate_initial_values" not in data:
+        if "match_gate_initial_values" not in data:
             match_dims = data.get("match_dims")
             if isinstance(match_dims, (list, tuple)) and match_dims:
                 return {
@@ -279,10 +335,6 @@ class ModelSettings(StrictModel):
         for level in self.lightweight_matching_levels:
             if not 0 <= level < levels or not self.match_dims[level]:
                 raise ValueError("lightweight_matching_levels requires enabled matching levels")
-        if len(set(self.hatch_scales)) != len(self.hatch_scales):
-            raise ValueError("hatch_scales must be distinct")
-        if self.hatch_scales != [1.0] and not self.cross_attention:
-            raise ValueError("hatch_scales other than [1.0] require cross_attention")
         if any(c % self.group_norm_groups_drawings for c in self.drawing_channels):
             raise ValueError("drawing channels must be divisible by their GroupNorm groups")
         if any(c % self.group_norm_groups_hatchings for c in self.hatch_channels):
@@ -307,7 +359,7 @@ class ModelSettings(StrictModel):
                 if channels * transformer.mlp_ratio < 1:
                     raise ValueError(f"{name} feedforward dimension must be at least 1")
         cross_attention_levels = set()
-        for attention in self.cross_attention:
+        for attention in self.cross_attention.levels:
             level = attention.level
             if level >= levels:
                 raise ValueError("cross_attention level must be smaller than the number of levels")
@@ -446,7 +498,14 @@ class Config(StrictModel):
         if not isinstance(model, dict):
             return data  # Let the normal field validator describe malformed model data.
         # Saved configurations are complete and must remain usable without the source file.
-        if (info.context and info.context.get("saved_checkpoint")) or ModelSettings.model_fields.keys() <= model.keys():
+        if info.context and info.context.get("saved_checkpoint"):
+            return data
+        model = _normalize_cross_attention(model)
+        attention = model.get("cross_attention")
+        attention_complete = isinstance(attention, CrossAttentionConfig) or (
+            isinstance(attention, dict) and CrossAttentionConfig.model_fields.keys() <= attention.keys()
+        )
+        if ModelSettings.model_fields.keys() <= model.keys() and attention_complete:
             return data
         source = training.get("load_model_path") or training.get("checkpoint_path")
         if source:
@@ -464,7 +523,7 @@ def merge_model_settings(saved: ModelSettings, overrides: dict) -> dict:
         for key, value in patch.items():
             result[key] = merge(result[key], value) if isinstance(value, dict) and isinstance(result.get(key), dict) else value
         return result
-    return merge(saved.model_dump(), overrides)
+    return merge(saved.model_dump(), _normalize_cross_attention(overrides))
 
 
 def config_from_pt_data(data: object) -> Config | None:

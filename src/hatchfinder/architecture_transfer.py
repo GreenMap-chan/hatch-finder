@@ -33,7 +33,7 @@ def _signature(name, config):
     # Equal tensor shapes alone do not establish semantic compatibility.
     match = re.fullmatch(r"cross_attention\.(\d+)\.(query_projection|key_value_projection|context_projection)", name)
     if match:
-        return next(a.num_heads for a in config.cross_attention if a.level == int(match[1]))
+        return next(a.num_heads for a in config.cross_attention.levels if a.level == int(match[1]))
     match = re.fullmatch(r"hatch_projections\.(\d+)", name)
     if match:
         level = int(match[1])

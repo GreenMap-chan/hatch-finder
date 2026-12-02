@@ -36,6 +36,23 @@ class ArchitectureTransferTests(unittest.TestCase):
         self.assertEqual(config.model.drawing_channels, [8, 16, 32])
         self.assertEqual(config.model.transformers[0].num_blocks, 1)
 
+    def test_cross_attention_overrides_inherit_scales_and_replace_level_list(self):
+        scales = [0.5, 1.0, 2.0]
+        source = HatchFinder(self.config, cross_attention={
+            "hatch_scales": scales, "levels": [{"level": 2, "num_heads": 4, "token_budget": 12}],
+        })
+        source.save_weights(self.path)
+        for overrides in ({"cross_attention": {"levels": [{"level": 2}]}}, {"cross_attention": [{"level": 2}]}):
+            attention = self.experiment(overrides).model.cross_attention
+            self.assertEqual(attention.hatch_scales, scales)
+            self.assertEqual(attention.levels[0].token_budget, 36)
+        partial = source.config.model.model_dump()
+        partial["cross_attention"] = {"hatch_scales": [1.0]}
+        for overrides in (partial, {"hatch_scales": [1.0]}):
+            attention = self.experiment(overrides).model.cross_attention
+            self.assertEqual(attention.hatch_scales, [1.0])
+            self.assertEqual(attention.levels, source.config.model.cross_attention.levels)
+
     def test_zero_gate_branch_preserves_predictions_and_old_weights(self):
         trainer = Train(self.experiment({"transformers": [{"level": 2, "initial_gate": 0.0}]}))
         for key, value in self.source.state_dict().items():

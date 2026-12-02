@@ -6,7 +6,6 @@ model:
   drawing_channels: [32, 64, 128]
   hatch_channels: [32, 64, 128]
   hatch_pool_sizes: [2, 4, 6]
-  hatch_scales: [1.0]  # Relative legend sizes for local matching, e.g. [0.5, 1.0, 2.0].
 
   match_dims: [64, 128, 256]
   match_feature_dims: [8, 16, 32]
@@ -24,12 +23,14 @@ model:
   downsample_stride: 2
 
   cross_attention:
-   - level: 2
-     num_heads: 8
-     downsample: 1
-     token_budget: 36  # Maximum spatial cells fitted to the legend's aspect ratio.
-     dropout: 0.0
-     initial_gate: 0.01
+    hatch_scales: [1.0]  # Relative legend sizes shared by all cross-attention levels.
+    levels:
+      - level: 2
+        num_heads: 8
+        downsample: 1
+        token_budget: 36  # Maximum spatial cells per legend scale at this level.
+        dropout: 0.0
+        initial_gate: 0.01
 
   transformers:
     - level: 2

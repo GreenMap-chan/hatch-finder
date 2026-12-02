@@ -133,14 +133,15 @@ tokens. Enable it for selected matching levels in your YAML configuration:
 
 ```yaml
 model:
-  hatch_scales: [0.5, 1.0, 2.0]
   cross_attention:
-    - level: 2
-      num_heads: 4
-      downsample: 2
-      token_budget: 36
-      dropout: 0.0
-      initial_gate: 0.01
+    hatch_scales: [0.5, 1.0, 2.0]
+    levels:
+      - level: 2
+        num_heads: 4
+        downsample: 2
+        token_budget: 36
+        dropout: 0.0
+        initial_gate: 0.01
 ```
 
 Levels are zero-based and must have a positive `match_dims[level]`, divisible by
@@ -151,8 +152,10 @@ pools the legend feature map to a grid fitted to its aspect ratio and embeds the
 input and budget allow it. Global matching and FiLM use the separate
 `hatch_pool_sizes[level]` square pool of the native legend.
 
-`hatch_scales` selects which relative legend sizes to compare at each enabled
-level. Sizes that round to the same pixel dimensions share one pass. With several
+`cross_attention.hatch_scales` defaults to `[1.0]` and applies to all listed
+levels. A new model starts with cross-attention disabled when the block is omitted.
+To disable inherited levels and scales, set `cross_attention: {hatch_scales: [1.0], levels: []}`.
+Sizes that round to the same pixel dimensions share one pass. With several
 scales, each drawing location blends their matches with learned weights and
 can give its weight to a zero-match option. `downsample` reduces the query
 grid before comparison. The fused map is resized once and added through the

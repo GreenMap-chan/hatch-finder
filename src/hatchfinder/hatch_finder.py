@@ -48,10 +48,7 @@ class HatchFinder(nn.Module):
             config.model = saved_model_config
 
         if model_overrides:
-            config.model = type(config.model).model_validate({
-                **config.model.model_dump(),
-                **model_overrides,
-            })
+            config.model = config.model.with_overrides(model_overrides)
         if device is not None:
             config.runtime = type(config.runtime).model_validate({
                 **config.runtime.model_dump(),
@@ -100,11 +97,11 @@ class HatchFinder(nn.Module):
                 match_dim=model_config.match_dims[settings.level],
                 output_dim=model_config.match_feature_dims[settings.level],
                 settings=settings,
-                multiscale=len(model_config.hatch_scales) > 1,
+                multiscale=len(model_config.cross_attention.hatch_scales) > 1,
             )
-            for settings in model_config.cross_attention
+            for settings in model_config.cross_attention.levels
         })
-        self.last_local_level = max((a.level for a in model_config.cross_attention), default=None)
+        self.last_local_level = max((a.level for a in model_config.cross_attention.levels), default=None)
 
         self.pixel_correlation = (
             PixelCorrelation(model_config.pixel_correlation)
@@ -183,7 +180,7 @@ class HatchFinder(nn.Module):
         native_size = tuple(hatch.shape[-2:])
         sizes = {
             tuple(max(1, round(side * scale)) for side in native_size)
-            for scale in self.config.model.hatch_scales
+            for scale in self.config.model.cross_attention.hatch_scales
         }
         vectors = [None] * len(self.config.model.match_dims)
         tokens = {key: [] for key in self.cross_attention}

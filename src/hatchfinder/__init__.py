@@ -3,6 +3,7 @@ from importlib.metadata import PackageNotFoundError, version
 from .config import (
     AugmentationSettings,
     Config,
+    CrossAttentionConfig,
     CrossAttentionSettings,
     DataSettings,
     ModelSettings,
@@ -22,6 +23,7 @@ from .checkpoint import convert_checkpoint_to_model
 __all__ = [
     "AugmentationSettings",
     "Config",
+    "CrossAttentionConfig",
     "CrossAttentionSettings",
     "DataSettings",
     "HatchFinder",
