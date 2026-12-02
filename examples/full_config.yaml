@@ -6,11 +6,13 @@ model:
   drawing_channels: [32, 64, 128]
   hatch_channels: [32, 64, 128]
   hatch_pool_sizes: [2, 4, 6]
+  hatch_scales: [1.0]  # Relative legend sizes for local matching, e.g. [0.5, 1.0, 2.0].
 
   match_dims: [64, 128, 256]
   match_feature_dims: [8, 16, 32]
   match_gate_initial_values: [0.01, 0.01, 1.0]
   matcher_channels: [256, 64]
+  lightweight_matching_levels: []  # Use [0] for a channel-wise product at full resolution.
 
   drawing_residual_blocks: [1, 1, 1]
   hatch_residual_blocks: [1, 1, 1]
@@ -25,6 +27,7 @@ model:
    - level: 2
      num_heads: 8
      downsample: 1
+     token_budget: 36  # Maximum spatial cells fitted to the legend's aspect ratio.
      dropout: 0.0
      initial_gate: 0.01
 
@@ -33,6 +36,8 @@ model:
       num_heads: 8
       num_blocks: 1
       downsample: 4
+      window_size: null  # E.g. 14 for local windows followed by one global block (num_blocks >= 2).
+      global_downsample: null  # Extra pooling for the global block, defaults to 4 in window mode.
       mlp_ratio: 4.0
       dropout: 0.0
       initial_gate: 0.01
@@ -42,6 +47,7 @@ model:
       num_heads: 8
       num_blocks: 1
       downsample: 2
+      min_axis_tokens: null  # E.g. 6 to preserve detail on the short axis of a thin legend.
       mlp_ratio: 4.0
       dropout: 0.0
       initial_gate: 0.5

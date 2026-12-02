@@ -6,7 +6,9 @@ import torch
 from pydantic import ValidationError
 
 from hatchfinder import HatchFinder, Train, load_config, PixelCorrelationSettings
-from hatchfinder.pixel_correlation import PixelCorrelation, _rectangular_max_pool2d
+from hatchfinder.pixel_correlation import (
+    PixelCorrelation, _drawing_change_table, _flat_drawing_windows, _rectangular_max_pool2d,
+)
 from hatchfinder.config import TrainingSettings
 
 
@@ -132,6 +134,68 @@ class PixelCorrelationTests(unittest.TestCase):
             for value in maps:
                 self.assertEqual(value.shape, (1, 1, 4, 4))
                 self.assertTrue(torch.isfinite(value).all())
+
+    def test_constant_rgb_and_pooled_constant_templates_give_zero_maps(self):
+        branch = PixelCorrelation(PixelCorrelationSettings(downsample=2))
+        # Odd crop extents use different averaging-bin sizes in the downsampled template.
+        gray = torch.full((1, 3, 93, 78), 228 / 255)
+        color = (torch.tensor([158, 163, 166]) / 255).view(1, 3, 1, 1).expand(1, 3, 58, 88)
+        checker = torch.eye(2).repeat(5, 11).expand(1, 3, -1, -1)
+        for hatch in (gray, color, checker):
+            for drawing in (torch.ones(1, 3, 53, 65), torch.rand(1, 3, 53, 65)):
+                with self.subTest(hatch=hatch.shape):
+                    centers, regions = branch.correlation_maps(drawing, hatch)
+                    for feature in (centers, regions):
+                        torch.testing.assert_close(feature, torch.zeros_like(feature), rtol=0, atol=0)
+
+    def test_textured_legend_on_constant_drawings_gives_zero_maps_including_edges(self):
+        branch = PixelCorrelation(PixelCorrelationSettings(downsample=2))
+        hatch = torch.rand(1, 3, 37, 46, generator=torch.Generator().manual_seed(74))
+        for rgb in ((255, 255, 255), (137, 137, 137), (31, 159, 203)):
+            color = (torch.tensor(rgb) / 255).view(1, 3, 1, 1)
+            for shape in ((93, 87), (2, 17)):
+                with self.subTest(rgb=rgb, shape=shape):
+                    drawing = color.expand(1, 3, *shape)
+                    for feature in branch.correlation_maps(drawing, hatch):
+                        torch.testing.assert_close(feature, torch.zeros_like(feature), rtol=0, atol=0)
+
+    def test_flat_window_lookup_matches_direct_pixel_comparison(self):
+        drawing = torch.full((1, 1, 7, 9), 0.5)
+        drawing[..., 2, 5] += torch.finfo(torch.float32).eps / 2  # One representable step.
+        drawing[..., 4:, :3] = 0.75
+        for gray in (drawing, drawing[..., 2:3, :], drawing[..., :, :1], drawing[..., :1, :1]):
+            table = _drawing_change_table(gray)
+            for h, w in ((2, 2), (3, 6), (6, 3), (4, 17), (11, 12)):
+                with self.subTest(drawing=gray.shape, window=(h, w)):
+                    padding = ((w-1)//2, w//2, (h-1)//2, h//2)
+                    padded = torch.nn.functional.pad(gray, padding, mode="replicate")
+                    patches = torch.nn.functional.unfold(padded, (h, w))
+                    flat = (patches == patches[:, :1]).all(dim=1).reshape_as(gray)
+                    self.assertTrue(torch.equal(_flat_drawing_windows(table, (h, w), padding), flat))
+
+    def test_local_flat_windows_with_a_faint_pattern_visible_in_one_orientation(self):
+        branch = PixelCorrelation(PixelCorrelationSettings(downsample=1))
+        hatch = torch.full((1, 3, 5, 18), 244 / 255)
+        hatch[..., -3:] = 245 / 255
+        for rotation in (0, 1):
+            with self.subTest(rotation=rotation):
+                drawing = torch.full((1, 3, 53, 61), 244 / 255)
+                crop = torch.rot90(hatch, rotation, (-2, -1))
+                h, w = crop.shape[-2:]
+                drawing[..., 16:16+h, 18:18+w] = crop
+                centers, regions = branch.correlation_maps(drawing, hatch)
+                self.assertGreater(centers[0, 0, 16+(h-1)//2, 18+(w-1)//2].item(), .9)
+                self.assertEqual(centers[0, 0, 42, 48].item(), 0)
+                self.assertEqual(regions[0, 0, 46, 58].item(), 0)
+
+    def test_one_gray_level_of_texture_still_matches(self):
+        branch = PixelCorrelation(PixelCorrelationSettings(downsample=1))
+        hatch = torch.full((1, 3, 13, 17), 244 / 255)
+        hatch[..., 1::5] = 245 / 255
+        drawing = torch.ones(1, 3, 39, 61)
+        drawing[..., 4:17, 6:23] = hatch
+        centers, _ = branch.correlation_maps(drawing, hatch)
+        self.assertGreater(centers[0, 0, 10, 14].item(), .9)
 
     def test_validation(self):
         for arguments in [{'hidden_channels': 0}, {'downsample': 0}]:

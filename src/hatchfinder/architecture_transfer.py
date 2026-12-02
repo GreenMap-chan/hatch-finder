@@ -9,6 +9,13 @@ from .config import model_config_from_pt_data
 
 
 def _semantic_name(name, config):
+    match = re.match(r"(drawing_encoder|hatch_encoder)\.transformers\.(\d+)\.transformer\.layers\.(\d+)(\..+)", name)
+    if match:
+        settings = config.transformers if match[1] == "drawing_encoder" else config.hatch_transformers
+        block = next(item for item in settings if item.level == int(match[2]))
+        if block.window_size is not None:
+            role = "global" if int(match[3]) == block.num_blocks - 1 else f"local.{match[3]}"
+            return f"{match[1]}.transformers.{match[2]}.windowed.{role}{match[4]}"
     match = re.match(r"heatmap_decoder.blocks\.(\d+)(.*)", name)
     if match:
         return f"decoder.level.{len(config.drawing_channels) - 2 - int(match[1])}{match[2]}"
@@ -24,6 +31,9 @@ def _semantic_name(name, config):
 
 def _signature(name, config):
     # Equal tensor shapes alone do not establish semantic compatibility.
+    match = re.fullmatch(r"cross_attention\.(\d+)\.(query_projection|key_value_projection|context_projection)", name)
+    if match:
+        return next(a.num_heads for a in config.cross_attention if a.level == int(match[1]))
     match = re.fullmatch(r"hatch_projections\.(\d+)", name)
     if match:
         level = int(match[1])
@@ -79,8 +89,7 @@ def transfer_weights(model, path):
                 reason = "input layout or normalization changed"
         if owner in attention_prefixes:
             for field, prefix in (("transformers", "drawing_encoder.transformers."),
-                                  ("hatch_transformers", "hatch_encoder.transformers."),
-                                  ("cross_attention", "cross_attention.")):
+                                  ("hatch_transformers", "hatch_encoder.transformers.")):
                 if owner.startswith(prefix):
                     level = int(owner[len(prefix):].split(".")[0])
                     old = {item.level: item for item in getattr(old_config, field)}.get(level)

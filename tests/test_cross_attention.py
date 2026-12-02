@@ -45,7 +45,7 @@ class CrossAttentionTests(unittest.TestCase):
             for parameter in branch.parameters():
                 self.assertIsNotNone(parameter.grad)
                 self.assertTrue(torch.isfinite(parameter.grad).all())
-            self.assertGreater(branch.attention.in_proj_weight.grad.abs().sum().item(), 0)
+            self.assertGreater(branch.query_projection.weight.grad.abs().sum().item(), 0)
             self.assertGreater(branch.hatch_projection.weight.grad.abs().sum().item(), 0)
             with torch.no_grad():
                 branch.gate.zero_()
@@ -57,7 +57,7 @@ class CrossAttentionTests(unittest.TestCase):
 
     def test_local_context_depends_on_hatch_and_handles_tiny_queries(self):
         torch.manual_seed(12)
-        branch = CrossAttention(8, 8, 4, 2, CrossAttentionSettings(
+        branch = CrossAttention(8, 8, 4, CrossAttentionSettings(
             level=0, num_heads=2, downsample=4, initial_gate=1,
         )).eval()
         drawing, hatch = torch.rand(2, 8, 1, 3), torch.rand(2, 8, 2, 2)

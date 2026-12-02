@@ -5,6 +5,39 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _window_bands(length: int, window: int, shifted: bool):
+    """Runs of equal-size windows along one axis, with clipped edge windows."""
+    if length <= window:
+        return [(0, length, length)]
+    start = window // 2 if shifted else 0
+    end = start + (length - start) // window * window
+    bands = []
+    if start:
+        bands.append((0, start, start))
+    if end > start:
+        bands.append((start, end, window))
+    if end < length:
+        bands.append((end, length, length - end))
+    return bands
+
+
+def _window_attention(x: torch.Tensor, layer: nn.Module, window: int, shifted: bool) -> torch.Tensor:
+    # Batch windows of equal shape. Edge tokens attend only to real neighbours.
+    batch, height, width, channels = x.shape
+    x_bands = _window_bands(width, window, shifted)
+    rows = []
+    for top, bottom, wh in _window_bands(height, window, shifted):
+        cols = []
+        for left, right, ww in x_bands:
+            nh, nw = (bottom - top) // wh, (right - left) // ww
+            tile = x[:, top:bottom, left:right].reshape(batch, nh, wh, nw, ww, channels)
+            tokens = tile.transpose(2, 3).reshape(batch * nh * nw, wh * ww, channels)
+            updated = layer(tokens).reshape(batch, nh, nw, wh, ww, channels)
+            cols.append(updated.transpose(2, 3).reshape(batch, bottom - top, right - left, channels))
+        rows.append(cols[0] if len(cols) == 1 else torch.cat(cols, dim=2))
+    return rows[0] if len(rows) == 1 else torch.cat(rows, dim=1)
+
+
 class SpatialTransformer(nn.Module):
     def __init__(
         self,
@@ -15,6 +48,9 @@ class SpatialTransformer(nn.Module):
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
         initial_gate: float = 0.01,
+        min_axis_tokens: int | None = None,
+        window_size: int | None = None,
+        global_downsample: int | None = None,
     ):
         super().__init__()
 
@@ -37,6 +73,9 @@ class SpatialTransformer(nn.Module):
 
         self.channels = channels
         self.downsample = downsample
+        self.min_axis_tokens = min_axis_tokens
+        self.window_size = window_size
+        self.global_downsample = 4 if global_downsample is None else global_downsample
 
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=channels,
@@ -51,6 +90,7 @@ class SpatialTransformer(nn.Module):
         self.transformer = nn.TransformerEncoder(
             encoder_layer,
             num_layers=num_blocks,
+            enable_nested_tensor=False,
         )
 
         # Transformer изначально не влияет на CNN features.
@@ -127,6 +167,22 @@ class SpatialTransformer(nn.Module):
 
         return encoding.to(dtype=dtype)
 
+    def _windowed_transformer(self, tokens: torch.Tensor, height: int, width: int) -> torch.Tensor:
+        batch, _, channels = tokens.shape
+        spatial = tokens.reshape(batch, height, width, channels)
+        for index in range(len(self.transformer.layers) - 1):
+            spatial = _window_attention(spatial, self.transformer.layers[index], self.window_size,
+                                        shifted=index % 2 == 1)
+        detail = spatial.permute(0, 3, 1, 2)
+        stride = tuple(min(self.global_downsample, n) for n in (height, width))
+        if stride == (1, 1):
+            return self.transformer.layers[-1](spatial.reshape(batch, -1, channels))
+        coarse = F.avg_pool2d(detail, stride, ceil_mode=True, count_include_pad=False)
+        summary = coarse.flatten(2).transpose(1, 2)
+        delta = (self.transformer.layers[-1](summary) - summary).transpose(1, 2).reshape_as(coarse)
+        detail = detail + F.interpolate(delta, size=(height, width), mode="bilinear", align_corners=False)
+        return detail.flatten(2).transpose(1, 2)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -136,14 +192,12 @@ class SpatialTransformer(nn.Module):
 
         # [B, C, H, W] -> [B, C, h, w]
         if self.downsample > 1:
-            x = F.avg_pool2d(
-                x,
-                kernel_size=(
-                    min(self.downsample, x.shape[-2]),
-                    min(self.downsample, x.shape[-1]),
-                ),
-                stride=self.downsample,
-            )
+            size = x.shape[-2:]
+            stride = tuple(min(self.downsample, n) for n in size)
+            if self.min_axis_tokens is not None:
+                stride = tuple(min(self.downsample, max(1, n // self.min_axis_tokens)) for n in size)
+            if stride != (1, 1):
+                x = F.avg_pool2d(x, stride, ceil_mode=True, count_include_pad=False)
 
         batch_size, channels, height, width = x.shape
 
@@ -160,7 +214,10 @@ class SpatialTransformer(nn.Module):
         x = x + positional_encoding
 
         # [B, N, C] -> [B, N, C]
-        x = self.transformer(x)
+        if self.window_size is None:
+            x = self.transformer(x)
+        else:
+            x = self._windowed_transformer(x, height, width)
 
         # [B, N, C] -> [B, C, H, W]
         x = x.transpose(1, 2).reshape(
@@ -171,7 +228,7 @@ class SpatialTransformer(nn.Module):
         )
 
         # Возвращаем исходное spatial resolution.
-        if self.downsample > 1:
+        if x.shape[-2:] != identity.shape[-2:]:
             x = F.interpolate(
                 x,
                 size=identity.shape[-2:],

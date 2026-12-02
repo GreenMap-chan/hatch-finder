@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 
 import torch
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
 PT_FORMAT_VERSION = 1
@@ -167,14 +167,26 @@ class TransformerSettings(StrictModel):
     num_heads: int = Field(default=8, gt=0)
     num_blocks: int = Field(default=1, ge=1)
     downsample: int = Field(default=1, ge=1)
+    min_axis_tokens: int | None = Field(default=None, ge=1)
+    window_size: int | None = Field(default=None, ge=1)
+    global_downsample: int | None = Field(default=None, ge=1)
     mlp_ratio: float = Field(default=4.0, gt=0.0, allow_inf_nan=False)
     dropout: float = Field(default=0.0, ge=0.0, le=1.0)
     initial_gate: float = Field(default=0.01, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def validate_windows(self) -> "TransformerSettings":
+        if self.global_downsample is not None and self.window_size is None:
+            raise ValueError("global_downsample requires window_size")
+        if self.window_size is not None and self.num_blocks < 2:
+            raise ValueError("window_size requires at least one local and one global block")
+        return self
 
 class CrossAttentionSettings(StrictModel):
     level: int = Field(ge=0)
     num_heads: int = Field(default=8, gt=0)
     downsample: int = Field(default=1, ge=1)
+    token_budget: int = Field(default=36, ge=1)
     dropout: float = Field(default=0.0, ge=0.0, le=1.0)
     initial_gate: float = Field(default=0.01, allow_inf_nan=False)
 
@@ -190,6 +202,10 @@ class ModelSettings(StrictModel):
     drawing_channels: list[int] = Field(default_factory=lambda: [32, 64, 128])
     hatch_channels: list[int] = Field(default_factory=lambda: [32, 64, 128])
     hatch_pool_sizes: list[int] = Field(default_factory=lambda: [2, 4, 6])
+    hatch_scales: list[Annotated[float, Field(gt=0, allow_inf_nan=False)]] = Field(
+        default_factory=lambda: [1.0], min_length=1
+    )
+    lightweight_matching_levels: list[int] = Field(default_factory=list)
     match_dims: list[int] = Field(default_factory=lambda: [64, 128, 256])
     match_feature_dims: list[int] = Field(default_factory=lambda: [8, 16, 32])
     match_gate_initial_values: list[float] = Field(
@@ -206,6 +222,11 @@ class ModelSettings(StrictModel):
     transformers: list[TransformerSettings] = Field(default_factory=list)
     hatch_transformers: list[TransformerSettings] = Field(default_factory=list)
     cross_attention: list[CrossAttentionSettings] = Field(default_factory=list)
+
+    def drawing_match_dim(self, level: int) -> int:
+        if level in self.lightweight_matching_levels and all(a.level != level for a in self.cross_attention):
+            return self.match_feature_dims[level]
+        return self.match_dims[level]
 
     @model_validator(mode="before")
     @classmethod
@@ -253,6 +274,15 @@ class ModelSettings(StrictModel):
             raise ValueError("enabled matching levels must have positive match_feature_dims")
         if self.match_dims[-1] == 0:
             raise ValueError("the deepest matching level must be enabled")
+        if len(set(self.lightweight_matching_levels)) != len(self.lightweight_matching_levels):
+            raise ValueError("duplicate lightweight_matching_levels")
+        for level in self.lightweight_matching_levels:
+            if not 0 <= level < levels or not self.match_dims[level]:
+                raise ValueError("lightweight_matching_levels requires enabled matching levels")
+        if len(set(self.hatch_scales)) != len(self.hatch_scales):
+            raise ValueError("hatch_scales must be distinct")
+        if self.hatch_scales != [1.0] and not self.cross_attention:
+            raise ValueError("hatch_scales other than [1.0] require cross_attention")
         if any(c % self.group_norm_groups_drawings for c in self.drawing_channels):
             raise ValueError("drawing channels must be divisible by their GroupNorm groups")
         if any(c % self.group_norm_groups_hatchings for c in self.hatch_channels):
@@ -400,7 +430,7 @@ class Config(StrictModel):
 
     @model_validator(mode="before")
     @classmethod
-    def inherit_model_settings(cls, data):
+    def inherit_model_settings(cls, data, info: ValidationInfo):
         if not isinstance(data, dict):
             return data
         training = data.get("training", {})
@@ -416,7 +446,7 @@ class Config(StrictModel):
         if not isinstance(model, dict):
             return data  # Let the normal field validator describe malformed model data.
         # Saved configurations are complete and must remain usable without the source file.
-        if isinstance(model, dict) and set(ModelSettings.model_fields) <= model.keys():
+        if (info.context and info.context.get("saved_checkpoint")) or ModelSettings.model_fields.keys() <= model.keys():
             return data
         source = training.get("load_model_path") or training.get("checkpoint_path")
         if source:
@@ -445,7 +475,7 @@ def config_from_pt_data(data: object) -> Config | None:
     if format_version != PT_FORMAT_VERSION:
         raise ValueError(f"Unsupported .pt format version: {format_version}")
 
-    return Config.model_validate(data["config"])
+    return Config.model_validate(data["config"], context={"saved_checkpoint": True})
 
 
 def model_config_from_pt_data(data: object) -> ModelSettings | None:

@@ -84,7 +84,7 @@ class HatchFinder(nn.Module):
         self.drawing_projections = nn.ModuleDict({
             str(level): nn.Conv2d(
                 channels,
-                match_dim,
+                model_config.drawing_match_dim(level),
                 kernel_size=1,
             )
             for level, (channels, match_dim) in enumerate(zip(
@@ -99,11 +99,12 @@ class HatchFinder(nn.Module):
                 hatch_channels=model_config.hatch_channels[settings.level],
                 match_dim=model_config.match_dims[settings.level],
                 output_dim=model_config.match_feature_dims[settings.level],
-                pool_size=model_config.hatch_pool_sizes[settings.level],
                 settings=settings,
+                multiscale=len(model_config.hatch_scales) > 1,
             )
             for settings in model_config.cross_attention
         })
+        self.last_local_level = max((a.level for a in model_config.cross_attention), default=None)
 
         self.pixel_correlation = (
             PixelCorrelation(model_config.pixel_correlation)
@@ -179,27 +180,30 @@ class HatchFinder(nn.Module):
         return inference.image_to_tensor(self, image, mode)
 
     def _encode_hatch(self, hatch: torch.Tensor):
-        hatch_features = self.hatch_encoder(hatch)
-        hatch_vectors = [None] * len(hatch_features)
-        pooled_hatches = {}
-
-        for level, feature in enumerate(hatch_features):
-            key = str(level)
-            if key not in self.hatch_projections:
-                continue
-
-            pool_size = self.config.model.hatch_pool_sizes[level]
-            pooled_feature = F.adaptive_avg_pool2d(
-                feature,
-                output_size=(pool_size, pool_size),
-            )
-            hatch_vectors[level] = self.hatch_projections[key](
-                pooled_feature.flatten(1)
-            )
-            if key in self.cross_attention:
-                pooled_hatches[key] = pooled_feature
-
-        return hatch_vectors, pooled_hatches
+        native_size = tuple(hatch.shape[-2:])
+        sizes = {
+            tuple(max(1, round(side * scale)) for side in native_size)
+            for scale in self.config.model.hatch_scales
+        }
+        vectors = [None] * len(self.config.model.match_dims)
+        tokens = {key: [] for key in self.cross_attention}
+        # Native features serve FiLM and global matching, even when 1x is omitted.
+        for size in [native_size, *sorted(sizes - {native_size})]:
+            scaled = hatch
+            if size != native_size:
+                # Antialiased resize also supports callers passing half-precision inputs.
+                source = hatch.float() if hatch.dtype in (torch.float16, torch.bfloat16) else hatch
+                scaled = F.interpolate(source, size=size, mode="bilinear", align_corners=False,
+                                       antialias=True).to(hatch.dtype)
+            last_level = None if size == native_size else self.last_local_level
+            for level, feature in enumerate(self.hatch_encoder(scaled, last_level=last_level)):
+                key = str(level)
+                if size == native_size and key in self.hatch_projections:
+                    pooled = F.adaptive_avg_pool2d(feature, self.config.model.hatch_pool_sizes[level])
+                    vectors[level] = self.hatch_projections[key](pooled.flatten(1))
+                if size in sizes and key in self.cross_attention:
+                    tokens[key].append(self.cross_attention[key].encode_hatch(feature))
+        return vectors, tokens
 
     def _encode_drawing(self, drawing: torch.Tensor, mask: torch.Tensor):
         drawing_features = self.drawing_encoder(drawing, mask)
@@ -229,27 +233,23 @@ class HatchFinder(nn.Module):
 
         if _feature_keys is None:
             drawing_features, drawing_vectors = self._encode_drawing(drawing, mask)
-            hatch_vectors, pooled_hatches = self._encode_hatch(hatch)
+            hatch_vectors, hatch_tokens = self._encode_hatch(hatch)
         else:
             if self.training or not torch.is_inference_mode_enabled():
                 raise RuntimeError("Feature keys require inference mode and model.eval()")
             drawing_key, hatch_key = _feature_keys
             drawing_features, drawing_vectors = self._drawing_cache.get_or_compute(
                 drawing_key, self._encode_drawing, drawing, mask)
-            hatch_vectors, pooled_hatches = self._hatch_cache.get_or_compute(
+            hatch_vectors, hatch_tokens = self._hatch_cache.get_or_compute(
                 hatch_key, self._encode_hatch, hatch)
 
-        local_matching = {
-            key: branch(drawing_vectors[int(key)], pooled_hatches[key])
-            for key, branch in self.cross_attention.items()
-        }
         matching_map = self.output_comparison(
             drawing_vectors,
             hatch_vectors,
         )
-        for key, correction in local_matching.items():
+        for key, branch in self.cross_attention.items():
             level = int(key)
-            matching_map[level] = matching_map[level] + correction
+            matching_map[level] = matching_map[level] + branch(drawing_vectors[level], hatch_tokens[key])
 
         logits = self.heatmap_decoder(
             matching_map,
@@ -326,7 +326,7 @@ class HatchFinder(nn.Module):
         optimizer,
         scheduler,
         epoch: int,
-        best_metric: float,
+        best_metric: float | None,
         patience_counter: int,
         path: Path = Path("runs/checkpoint.pt"),
         *,
@@ -338,7 +338,7 @@ class HatchFinder(nn.Module):
             consecutive_skipped_updates=consecutive_skipped_updates, epoch_progress=epoch_progress,
         )
 
-    def load_checkpoint(self, optimizer, scheduler, path: Path) -> tuple[int, float, int]:
+    def load_checkpoint(self, optimizer, scheduler, path: Path) -> tuple[int, float | None, int]:
         return checkpoint.load_checkpoint(self, optimizer, scheduler, path)
 
     def save_weights(self, path: Path):

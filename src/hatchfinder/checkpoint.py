@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 
 import torch
@@ -39,7 +40,7 @@ def save_checkpoint(model, optimizer, scheduler, epoch, best_metric, patience_co
     )
 
 
-def load_checkpoint(model, optimizer, scheduler, path) -> tuple[int, float, int]:
+def load_checkpoint(model, optimizer, scheduler, path) -> tuple[int, float | None, int]:
     return restore_training_checkpoint(model, optimizer, scheduler, path)[:3]
 
 
@@ -57,10 +58,15 @@ def restore_training_checkpoint(model, optimizer, scheduler, path, *, include_pr
     if scheduler:
         scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
     progress = checkpoint.get("epoch_progress")
+    best_metric = checkpoint["best_metric"]
+    patience_counter = checkpoint["patience_counter"]
+    # A previous run could have saved NaN as its initial best score.
+    if best_metric is None or not math.isfinite(best_metric):
+        best_metric, patience_counter = None, 0
     state = (
         checkpoint["epoch"] if progress else checkpoint["epoch"] + 1,
-        checkpoint["best_metric"],
-        checkpoint["patience_counter"],
+        best_metric,
+        patience_counter,
         checkpoint.get("consecutive_skipped_updates", 0),
     )
     return (*state, progress) if include_progress else state

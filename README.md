@@ -133,35 +133,50 @@ tokens. Enable it for selected matching levels in your YAML configuration:
 
 ```yaml
 model:
+  hatch_scales: [0.5, 1.0, 2.0]
   cross_attention:
     - level: 2
-      num_heads: 8
-      downsample: 1
+      num_heads: 4
+      downsample: 2
+      token_budget: 36
       dropout: 0.0
       initial_gate: 0.01
 ```
 
 Levels are zero-based and must have a positive `match_dims[level]`, divisible by
-`num_heads`. The attention width is `match_dims[level]`; each head uses
-`match_dims[level] / num_heads` features. Keys and values come from the
-`hatch_pool_sizes[level]` square grid, projected per cell and augmented with
-learned positional embeddings. Queries come from projected drawing features.
-The local matcher compares queries and attended hatch context using their
-concatenation, absolute difference, and product. Its output is added to the
-existing matching map through a trainable gate initialized by `initial_gate`.
+`num_heads`. Queries come from the drawing. With its `token_budget`, the model
+pools the legend feature map to a grid fitted to its aspect ratio and embeds the
+2D cell centers. A budget of 36 gives a 3×12 grid on an 8×32 feature map and a
+6×6 grid on a large square. The short axis keeps at least two cells when the
+input and budget allow it. Global matching and FiLM use the separate
+`hatch_pool_sizes[level]` square pool of the native legend.
 
-`downsample` reduces only the drawing query grid; the local matching map is
-interpolated back before addition. The attention score dimensions are
-`N_drawing × hatch_pool_sizes[level]²` per head. Multiple entries enable multiple
-levels; each level may appear only once. `dropout` applies to attention weights.
+`hatch_scales` selects which relative legend sizes to compare at each enabled
+level. Sizes that round to the same pixel dimensions share one pass. With several
+scales, each drawing location blends their matches with learned weights and
+can give its weight to a zero-match option. `downsample` reduces the query
+grid before comparison. The fused map is resized once and added through the
+level's trainable gate. The drawing encoder and decoder run once per pair.
+Keyed inference reuses the legend features for all scales. Optional pixel
+correlation still uses the native legend.
+
+On `lightweight_matching_levels`, the decoder receives a channel-wise product
+of projected drawing and legend features. Other levels use the dense matcher
+configured by `matcher_channels`.
+
+In either encoder, `min_axis_tokens` limits pooling independently on each axis.
+For example, with `downsample: 2` and `min_axis_tokens: 6`, an 8×32 map becomes
+8×16. With `window_size: 14`, all but the last transformer block use 14×14 token
+windows with alternating half-window offsets. The last block sees the full map
+pooled by `global_downsample` (default 4) and adds global context back to the
+detailed map. Omitting `window_size` keeps global attention in every block.
 
 ## Training
 
 For training on your own dataset, use
 [`examples/recommended.yaml`](examples/recommended.yaml) as a recommended
-starting point. It includes a four-level model, pixel correlation, and four
-transformer blocks in each encoder. Tune the training settings for your data
-and hardware; this preset is not a guarantee of optimal results.
+starting point. It includes three encoder levels, pixel correlation, lightweight
+full-resolution matching, and multiscale spatial matching on levels 1 and 2.
 
 The preset leaves dataset and output paths unset. Pass your own paths to
 `Train`, or set `data.dataset` and `output.directory` in a local copy of the
