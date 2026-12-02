@@ -13,6 +13,32 @@ def _rectangular_max_pool2d(value: torch.Tensor, kernel_size: tuple[int, int]):
     return F.max_pool2d(horizontal, (height, 1), stride=1)
 
 
+def _summed_area_table(values: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    sums = values.cumsum(dim=-1, dtype=dtype).cumsum(dim=-2, dtype=dtype)
+    return F.pad(sums, (1, 0, 1, 0))
+
+
+def _drawing_moment_table(gray: torch.Tensor) -> torch.Tensor:
+    # White padding contributes zero to both sums. FP64 preserves small variations
+    # when subtracting large cumulative sums on a nearly uniform drawing.
+    relative_to_white = gray.double() - 1.0
+    moments = torch.cat((relative_to_white, relative_to_white.square()), dim=1)
+    return _summed_area_table(moments, torch.float64)
+
+
+def _window_mean_and_energy(table: torch.Tensor, kernel_size: tuple[int, int],
+                            padding: tuple[int, int, int, int]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return mean relative to white and sum of squared deviations for each window."""
+    height, width = kernel_size
+    # Replicating the integral image clamps each corner lookup to the real drawing.
+    corners = F.pad(table, padding, mode="replicate")
+    bottom = corners[..., height:, width:] - corners[..., height:, :-width]
+    top = corners[..., :-height, width:] - corners[..., :-height, :-width]
+    total, squares = (bottom - top).chunk(2, dim=1)
+    mean = total / (height * width)
+    return mean, squares - total * mean
+
+
 def _drawing_change_table(gray: torch.Tensor) -> torch.Tensor:
     """Integral image counting 2x2 cells that contain a change in grayscale."""
     # Repeat the edge pixels so the artificial white NCC padding cannot add texture.
@@ -23,8 +49,7 @@ def _drawing_change_table(gray: torch.Tensor) -> torch.Tensor:
         | (corner != pixels[..., 1:, :-1])
         | (corner != pixels[..., 1:, 1:])
     )
-    counts = changed.cumsum(dim=-1, dtype=torch.int32).cumsum(dim=-2, dtype=torch.int32)
-    return F.pad(counts, (1, 0, 1, 0))
+    return _summed_area_table(changed, torch.int32)
 
 
 def _flat_drawing_windows(table: torch.Tensor, kernel_size: tuple[int, int],
@@ -55,22 +80,27 @@ class PixelCorrelation(nn.Module):
             raise ValueError("Pixel correlation requires batch_size=1; use gradient accumulation")
         if min(drawing.shape[-2:]) < self.downsample:
             raise ValueError("Drawing dimensions must be at least pixel_correlation.downsample")
-        # Local variance needs FP32 even when the rest of the model uses BF16.
+        # Use FP32 for the convolution and FP64 for the drawing's window statistics.
         with torch.autocast(device_type=drawing.device.type, enabled=False):
             gray = F.avg_pool2d(drawing.float().mean(1, keepdim=True), self.downsample)
             change_table = _drawing_change_table(gray)
+            moment_table = _drawing_moment_table(gray)
             hatch_rgb = hatch.float()
             # Subtract each channel's reference before averaging so a spatially
             # constant color gives exact zeros even in differently sized pooling bins.
-            hatch_gray = (hatch_rgb - hatch_rgb[..., :1, :1]).mean(1, keepdim=True)
+            anchor = hatch_rgb[..., :1, :1]
+            hatch_gray = (hatch_rgb - anchor).mean(1, keepdim=True)
             template = F.adaptive_avg_pool2d(
                 hatch_gray,
                 tuple(max(2, size // self.downsample) for size in hatch.shape[-2:]),
             )
             template_variance, template_mean = torch.var_mean(template, unbiased=False)
+            # Center the drawing near matching pixels before accumulating the FP32 dot product.
+            reference = anchor.mean() + template_mean
             # A flat template (including one flattened by pooling) has no NCC signal.
             template = torch.where(template_variance == 0, 0.0, template - template_mean)
             template_energy = template_variance * template.numel()
+            kernel_sum = template.sum(dtype=torch.float64)
             scores, regions = [], []
             window_stats = {}
             for rotation in range(4):
@@ -80,14 +110,17 @@ class PixelCorrelation(nn.Module):
                 window_size = (height, width)
                 if window_size not in window_stats:
                     padding = ((width-1)//2, width//2, (height-1)//2, height//2)
-                    padded = F.pad(gray, padding, value=1.0)
-                    mean = F.avg_pool2d(padded, window_size, stride=1)
-                    variance = (F.avg_pool2d(padded.square(), window_size, stride=1) - mean.square()).clamp_min(1e-7)
-                    denominator = (variance * height * width * template_energy).clamp_min(1e-10).sqrt()
+                    padded = F.pad(gray, padding, value=1.0) - reference
+                    mean, energy = _window_mean_and_energy(moment_table, window_size, padding)
+                    energy = energy.clamp_min(1e-7 * height * width)
+                    denominator = (energy * template_energy).clamp_min(1e-10).sqrt().to(gray.dtype)
+                    # The FP32 centered kernel can have a small residual sum. Remove
+                    # its response to the window's mean to keep the numerator centered.
+                    mean_response = ((mean + (1.0 - reference.double())) * kernel_sum).to(gray.dtype)
                     flat = _flat_drawing_windows(change_table, window_size, padding)
-                    window_stats[window_size] = padded, denominator, flat
-                padded, denominator, flat = window_stats[window_size]
-                numerator = F.conv2d(padded, kernel)
+                    window_stats[window_size] = padded, denominator, mean_response, flat
+                padded, denominator, mean_response, flat = window_stats[window_size]
+                numerator = F.conv2d(padded, kernel) - mean_response
                 score = (numerator / denominator).clamp(-1, 1).masked_fill(flat, 0)
                 scores.append(score)
                 # Inverse asymmetric padding preserves the crop extent for even sizes.

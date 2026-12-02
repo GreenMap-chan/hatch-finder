@@ -7,7 +7,8 @@ from pydantic import ValidationError
 
 from hatchfinder import HatchFinder, Train, load_config, PixelCorrelationSettings
 from hatchfinder.pixel_correlation import (
-    PixelCorrelation, _drawing_change_table, _flat_drawing_windows, _rectangular_max_pool2d,
+    PixelCorrelation, _drawing_change_table, _drawing_moment_table, _flat_drawing_windows,
+    _rectangular_max_pool2d, _window_mean_and_energy,
 )
 from hatchfinder.config import TrainingSettings
 
@@ -173,6 +174,23 @@ class PixelCorrelationTests(unittest.TestCase):
                     flat = (patches == patches[:, :1]).all(dim=1).reshape_as(gray)
                     self.assertTrue(torch.equal(_flat_drawing_windows(table, (h, w), padding), flat))
 
+    def test_window_moments_match_explicit_white_padded_patches(self):
+        drawing = torch.full((1, 1, 7, 9), 244 / 255)
+        drawing[..., ::2, ::3] = 245 / 255
+        drawing[..., 4:, :2] = 20 / 255
+        for gray in (drawing, drawing[..., :1, :], drawing[..., :, :1]):
+            table = _drawing_moment_table(gray)
+            for h, w in ((2, 2), (3, 6), (6, 3), (11, 12)):
+                with self.subTest(drawing=gray.shape, window=(h, w)):
+                    padding = ((w-1)//2, w//2, (h-1)//2, h//2)
+                    padded = torch.nn.functional.pad(gray.double(), padding, value=1.0)
+                    patches = torch.nn.functional.unfold(padded, (h, w))
+                    mean = patches.mean(dim=1, keepdim=True)
+                    energy = (patches - mean).square().sum(dim=1)
+                    actual_mean, actual_energy = _window_mean_and_energy(table, (h, w), padding)
+                    torch.testing.assert_close(actual_mean, (mean - 1).reshape_as(gray), rtol=0, atol=1e-12)
+                    torch.testing.assert_close(actual_energy, energy.reshape_as(gray), rtol=0, atol=1e-12)
+
     def test_local_flat_windows_with_a_faint_pattern_visible_in_one_orientation(self):
         branch = PixelCorrelation(PixelCorrelationSettings(downsample=1))
         hatch = torch.full((1, 3, 5, 18), 244 / 255)
@@ -196,6 +214,19 @@ class PixelCorrelationTests(unittest.TestCase):
         drawing[..., 4:17, 6:23] = hatch
         centers, _ = branch.correlation_maps(drawing, hatch)
         self.assertGreater(centers[0, 0, 10, 14].item(), .9)
+
+    def test_faint_stripes_match_at_different_brightnesses_and_reject_a_different_period(self):
+        branch = PixelCorrelation(PixelCorrelationSettings(downsample=2))
+        hatch = torch.full((1, 3, 48, 64), 244 / 255)
+        hatch[..., (torch.arange(64) // 4) % 2 == 1] = 245 / 255
+        # All four rotated windows lie inside the tile. The sampled stripes
+        # have integral periods, so the two different frequencies are orthogonal.
+        for background, stripe_width, expected in ((244, 4, 1.), (20, 4, 1.), (244, 2, 0.)):
+            with self.subTest(background=background, stripe_width=stripe_width):
+                drawing = torch.full((1, 3, 96, 96), background / 255)
+                drawing[..., (torch.arange(96) // stripe_width) % 2 == 1] = (background + 1) / 255
+                centers, _ = branch.correlation_maps(drawing, hatch)
+                self.assertAlmostEqual(centers[0, 0, 23, 23].item(), expected, delta=2e-4)
 
     def test_validation(self):
         for arguments in [{'hidden_channels': 0}, {'downsample': 0}]:
