@@ -14,6 +14,7 @@ from typing import Any, Literal
 from .config import Config, ModelSettings, config_from_pt_data, model_config_from_pt_data, save_config, merge_model_settings
 from .architecture_transfer import transfer_weights
 from .checkpoint import restore_training_checkpoint
+from .freezing import FreezeSchedule
 from .hatch_dataset import HatchDataset
 from .image_geometry import canvas_size
 from . import losses
@@ -57,6 +58,8 @@ def _intermediate_validation_batches(batch_count: int, accumulation: int, interv
 
 
 class Train:
+    _freeze_schedule: FreezeSchedule | None = None
+
     def __init__(
         self,
         config: Config | None = None,
@@ -101,6 +104,9 @@ class Train:
         elif config.training.load_model_path is not None and self.checkpoint_path is None:
             self.model.load_model(config.training.load_model_path)
 
+        if config.training.freeze_epochs:
+            self._freeze_schedule = FreezeSchedule(self.model, config.training.freeze_epochs)
+
         self.output_path = self._create_output_directory(
             config.output.directory,
             reuse=not transfer and (self.checkpoint_path is not None or not config.output.unique_run_directory),
@@ -126,7 +132,7 @@ class Train:
         else:
             config = config.model_copy(deep=True)
 
-        resumable_settings = {"epochs", "max_consecutive_skipped_updates", "validation_interval"}
+        resumable_settings = {"epochs", "max_consecutive_skipped_updates", "validation_interval", "freeze_epochs"}
         resume_overrides = resumable_settings & (config.training.model_fields_set | training_overrides.keys())
         output_specified = "directory" in config.output.model_fields_set or not isinstance(output_path, _Unset)
         dataset_specified = "dataset" in config.data.model_fields_set or not isinstance(dataset_path, _Unset)
@@ -479,6 +485,8 @@ class Train:
             sample_counts.update(example.get("sample_kind", ()))
 
             if batch_num % gradient_accum_steps == 0:
+                if self._freeze_schedule is not None:
+                    self._freeze_schedule.update(epoch, batch_num, train_batches_count, self.logger.log)
                 group_start = batch_num + 1
                 group_end = min(batch_num + gradient_accum_steps, train_batches_count)
                 group_loss = 0.0
@@ -677,6 +685,8 @@ class Train:
                 sample_ids.append(example.get("sample_ids"))
         finally:
             self.model.train()
+            if self._freeze_schedule is not None:
+                self._freeze_schedule.restore_training_modes()
 
         if not rows:
             raise _InvalidValidation("empty validation dataset")

@@ -61,6 +61,9 @@ training:
   # tversky_fp_weight: 0.3
   # tversky_fn_weight: 0.7
   epochs: 150
+  freeze_epochs:  # Module path -> epochs frozen from the start. Empty trains all blocks.
+    drawing_encoder: 2
+  # Example: {drawing_encoder: 2, drawing_encoder.transformers.2: 0, hatch_encoder: 0.5}
   validation_interval: 1.0  # Fraction of each epoch. Use 0.5 for halfway and epoch end.
 
   batch_size: 1

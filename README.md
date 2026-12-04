@@ -224,6 +224,32 @@ directory name. Set it to `false` to reuse the directory for a new training
 run. Resuming from `training.checkpoint_path` always uses the selected output
 directory without adding a suffix.
 
+Use `training.freeze_epochs` to hold selected blocks fixed at the start of
+training. Each key is an exact module path from `model.named_modules()`.
+Other paths include `heatmap_decoder`, `output_comparison`,
+`drawing_projections`, `hatch_projections`, and, when enabled,
+`pixel_correlation` or an attention level such as `cross_attention.2`.
+
+```yaml
+training:
+  freeze_epochs:
+    drawing_encoder: 2
+    drawing_encoder.transformers.2: 0
+    hatch_encoder: 0.5
+```
+
+In this example the drawing encoder is frozen for the first two epochs.
+Its level-2 transformer trains from the first batch because the more specific
+path takes precedence. The hatch encoder starts training at the first gradient
+accumulation group that begins at or after the midpoint of epoch one.
+While frozen, blocks run in evaluation mode and AdamW skips their weights.
+When a block resumes training, it uses its optimizer group's current learning
+rate. The default `{}` trains all blocks from the start.
+
+A checkpoint resume uses the saved schedule and the saved position within
+training. An explicit `freeze_epochs` on resume replaces the entire schedule.
+A new run initialized from weights starts counting at zero.
+
 Training uses BCE + soft Dice by default. To train with BCE + Tversky instead,
 set `training.loss: bce_tversky`; `training.tversky_fp_weight` and
 `training.tversky_fn_weight` default to `0.3` and `0.7` and must sum to one.
