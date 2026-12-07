@@ -3,6 +3,15 @@ import torch
 import torch.nn as nn
 
 
+class FeatureGroupNorm(nn.GroupNorm):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # A tiny scaled crop can leave one value per group. Its variance is zero.
+        if x.numel() == self.num_groups:
+            return torch.group_norm(
+                x, self.num_groups, self.weight, self.bias, self.eps, torch.backends.cudnn.enabled
+            )
+        return super().forward(x)
+
 
 class ResidualBlock(nn.Module):
     def __init__(
@@ -20,7 +29,7 @@ class ResidualBlock(nn.Module):
                 kernel_size=kernel_size,
                 padding=kernel_size // 2,
             ),
-            nn.GroupNorm(
+            FeatureGroupNorm(
                 num_groups=num_groups,
                 num_channels=channels,
             ),
@@ -32,7 +41,7 @@ class ResidualBlock(nn.Module):
                 kernel_size=kernel_size,
                 padding=kernel_size // 2,
             ),
-            nn.GroupNorm(
+            FeatureGroupNorm(
                 num_groups=num_groups,
                 num_channels=channels,
             ),

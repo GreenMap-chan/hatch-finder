@@ -5,17 +5,18 @@ model:
     enabled: true
     hidden_channels: 32
     downsample: 2
-  drawing_channels: [64, 128, 128, 256]
-  hatch_channels: [64, 128, 128, 256]
-  hatch_pool_sizes: [2, 4, 6, 6]
+  drawing_channels: [64, 128, 256]
+  hatch_channels: [64, 128, 256]
+  hatch_pool_sizes: [2, 4, 6]
 
-  match_dims: [64, 128, 256, 256]
-  match_feature_dims: [16, 24, 32, 32]
-  match_gate_initial_values: [0.3, 0.3, 0.3, 1.0]
-  matcher_channels: [256, 64]
+  match_dims: [64, 128, 256]
+  match_feature_dims: [16, 24, 32]
+  match_gate_initial_values: [0.3, 0.3, 1.0]
+  matcher_channels: [256, 128]
+  lightweight_matching_levels: [0]
 
-  drawing_residual_blocks: [1, 1, 1, 1]
-  hatch_residual_blocks: [1, 1, 1, 1]
+  drawing_residual_blocks: [1, 1, 1]
+  hatch_residual_blocks: [1, 1, 1]
 
   group_norm_groups_drawings: 8
   group_norm_groups_hatchings: 8
@@ -24,28 +25,40 @@ model:
   downsample_stride: 2
 
   cross_attention:
-   - level: 3
-     num_heads: 8
-     downsample: 1
-     dropout: 0.0
-     initial_gate: 0.01
+    hatch_scales: [0.5, 1.0, 2.0]
+    levels:
+      - level: 1
+        num_heads: 4
+        downsample: 2
+        token_budget: 16
+        dropout: 0.0
+        initial_gate: 0.01
+      - level: 2
+        num_heads: 4
+        downsample: 2
+        token_budget: 36
+        dropout: 0.0
+        initial_gate: 0.01
 
   transformers:
-    - level: 3
+    - level: 2
       num_heads: 8
-      num_blocks: 4
+      num_blocks: 5
       downsample: 2
+      window_size: 14
+      global_downsample: 4
       mlp_ratio: 8.0
       dropout: 0.0
       initial_gate: 0.02
 
   hatch_transformers:
-    - level: 3
+    - level: 2
       num_heads: 8
-      num_blocks: 4
+      num_blocks: 5
       downsample: 2
+      min_axis_tokens: 6
       mlp_ratio: 8.0
-      dropout: 0.0
+      dropout: 0.1
       initial_gate: 0.02
 
 training:

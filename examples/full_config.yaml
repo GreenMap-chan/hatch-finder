@@ -11,6 +11,7 @@ model:
   match_feature_dims: [8, 16, 32]
   match_gate_initial_values: [0.01, 0.01, 1.0]
   matcher_channels: [256, 64]
+  lightweight_matching_levels: []  # Use [0] for a channel-wise product at full resolution.
 
   drawing_residual_blocks: [1, 1, 1]
   hatch_residual_blocks: [1, 1, 1]
@@ -22,17 +23,22 @@ model:
   downsample_stride: 2
 
   cross_attention:
-   - level: 2
-     num_heads: 8
-     downsample: 1
-     dropout: 0.0
-     initial_gate: 0.01
+    hatch_scales: [1.0]  # Relative legend sizes shared by all cross-attention levels.
+    levels:
+      - level: 2
+        num_heads: 8
+        downsample: 1
+        token_budget: 36  # Maximum spatial cells per legend scale at this level.
+        dropout: 0.0
+        initial_gate: 0.01
 
   transformers:
     - level: 2
       num_heads: 8
       num_blocks: 1
       downsample: 4
+      window_size: null  # E.g. 14 for local windows followed by one global block (num_blocks >= 2).
+      global_downsample: null  # Extra pooling for the global block, defaults to 4 in window mode.
       mlp_ratio: 4.0
       dropout: 0.0
       initial_gate: 0.01
@@ -42,6 +48,7 @@ model:
       num_heads: 8
       num_blocks: 1
       downsample: 2
+      min_axis_tokens: null  # E.g. 6 to preserve detail on the short axis of a thin legend.
       mlp_ratio: 4.0
       dropout: 0.0
       initial_gate: 0.5
@@ -54,6 +61,9 @@ training:
   # tversky_fp_weight: 0.3
   # tversky_fn_weight: 0.7
   epochs: 150
+  freeze_epochs:  # Module path -> epochs frozen from the start. Empty trains all blocks.
+    drawing_encoder: 2
+  # Example: {drawing_encoder: 2, drawing_encoder.transformers.2: 0, hatch_encoder: 0.5}
   validation_interval: 1.0  # Fraction of each epoch. Use 0.5 for halfway and epoch end.
 
   batch_size: 1

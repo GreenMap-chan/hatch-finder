@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 
-from .residual_block import ResidualBlock
+from .residual_block import FeatureGroupNorm, ResidualBlock
 from .spatial_transformer import SpatialTransformer
 
 from .config import ModelSettings
@@ -26,7 +26,7 @@ class HatchEncoder(nn.Module):
                     stride=1 if i == 0 else config.downsample_stride,
                     padding=config.kernel_size // 2,
                 ),
-                nn.GroupNorm(
+                FeatureGroupNorm(
                     num_groups=config.group_norm_groups_hatchings,
                     num_channels=out_channels,
                 ),
@@ -39,7 +39,7 @@ class HatchEncoder(nn.Module):
                     stride=1,
                     padding=config.kernel_size // 2,
                 ),
-                nn.GroupNorm(
+                FeatureGroupNorm(
                     num_groups=config.group_norm_groups_hatchings,
                     num_channels=out_channels,
                 ),
@@ -61,15 +61,10 @@ class HatchEncoder(nn.Module):
         for settings in config.hatch_transformers:
             self.transformers[str(settings.level)] = SpatialTransformer(
                 channels=config.hatch_channels[settings.level],
-                num_heads=settings.num_heads,
-                num_blocks=settings.num_blocks,
-                downsample=settings.downsample,
-                mlp_ratio=settings.mlp_ratio,
-                dropout=settings.dropout,
-                initial_gate=settings.initial_gate,
+                **settings.model_dump(exclude={"level"}),
             )
 
-    def forward(self, hatch: torch.Tensor):
+    def forward(self, hatch: torch.Tensor, *, last_level: int | None = None):
         features = []
 
         x = hatch
@@ -79,5 +74,7 @@ class HatchEncoder(nn.Module):
             if str(level) in self.transformers:
                 x = self.transformers[str(level)](x)
             features.append(x)
+            if level == last_level:
+                break
 
         return features

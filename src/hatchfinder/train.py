@@ -14,6 +14,7 @@ from typing import Any, Literal
 from .config import Config, ModelSettings, config_from_pt_data, model_config_from_pt_data, save_config, merge_model_settings
 from .architecture_transfer import transfer_weights
 from .checkpoint import restore_training_checkpoint
+from .freezing import FreezeSchedule
 from .hatch_dataset import HatchDataset
 from .image_geometry import canvas_size
 from . import losses
@@ -25,6 +26,10 @@ class _Unset:
 
 
 UNSET = _Unset()
+
+
+class _InvalidValidation(FloatingPointError):
+    """This validation pass cannot be compared with the best score."""
 
 
 class _EpochSampler(RandomSampler):
@@ -53,6 +58,8 @@ def _intermediate_validation_batches(batch_count: int, accumulation: int, interv
 
 
 class Train:
+    _freeze_schedule: FreezeSchedule | None = None
+
     def __init__(
         self,
         config: Config | None = None,
@@ -97,6 +104,9 @@ class Train:
         elif config.training.load_model_path is not None and self.checkpoint_path is None:
             self.model.load_model(config.training.load_model_path)
 
+        if config.training.freeze_epochs:
+            self._freeze_schedule = FreezeSchedule(self.model, config.training.freeze_epochs)
+
         self.output_path = self._create_output_directory(
             config.output.directory,
             reuse=not transfer and (self.checkpoint_path is not None or not config.output.unique_run_directory),
@@ -122,7 +132,7 @@ class Train:
         else:
             config = config.model_copy(deep=True)
 
-        resumable_settings = {"epochs", "max_consecutive_skipped_updates", "validation_interval"}
+        resumable_settings = {"epochs", "max_consecutive_skipped_updates", "validation_interval", "freeze_epochs"}
         resume_overrides = resumable_settings & (config.training.model_fields_set | training_overrides.keys())
         output_specified = "directory" in config.output.model_fields_set or not isinstance(output_path, _Unset)
         dataset_specified = "dataset" in config.data.model_fields_set or not isinstance(dataset_path, _Unset)
@@ -390,6 +400,7 @@ class Train:
             "valid",
             self.config.data,
             self.config.augmentation,
+            include_sample_ids=True,
         )
         valid_loader = DataLoader(
             dataset_valid,
@@ -421,21 +432,31 @@ class Train:
             consecutive_skipped_updates=self.consecutive_skipped_updates, epoch_progress=epoch_progress,
         )
 
-    def _ensure_best_checkpoint(self, scheduler, best_metric, val_loss: float) -> float:
-        if best_metric is None:
-            best_metric = val_loss
+    def _ensure_best_checkpoint(self, scheduler, best_metric, val_loss: float | None) -> float | None:
         best_path = self.output_path / "best.pt"
-        if self.checkpoint_path is None or self.dataset_changed:
-            self._save_checkpoint(scheduler, self.start_epoch - 1, best_metric, 0, best_path)
-        elif not best_path.exists():
+        if self.checkpoint_path is not None and not self.dataset_changed and best_metric is not None:
+            if best_path.exists():
+                return best_metric
             previous_best = self.checkpoint_path.parent / "best.pt"
             if previous_best.exists():
                 shutil.copy2(previous_best, best_path)
-            else:
-                best_metric = val_loss
-                epoch = self.start_epoch if self.resume_progress else self.start_epoch - 1
-                self._save_checkpoint(scheduler, epoch, best_metric, 0, best_path, self.resume_progress)
-        return best_metric
+                return best_metric
+        if val_loss is None or not math.isfinite(val_loss):
+            return None
+        epoch = self.start_epoch if self.resume_progress else self.start_epoch - 1
+        self._save_checkpoint(scheduler, epoch, val_loss, 0, best_path, self.resume_progress)
+        return val_loss
+
+    def _validation_metric(self, loader, position: str) -> float | None:
+        try:
+            loss, bce, dice = self.get_valid_loss(loader)
+            if not all(math.isfinite(value) for value in (loss, bce, dice)):
+                raise _InvalidValidation(f"non-finite metrics: valid_loss={loss}, BCE={bce}, Dice={dice}")
+        except _InvalidValidation as error:
+            self.logger.log(f"{position}validation skipped: {error}")
+            return None
+        self.logger.log(f"{position}valid_loss: {loss:.5f} | BCE: {bce:.5f} | Dice: {dice:.5f}")
+        return loss
 
     def _run_training_epoch(self, train_loader: DataLoader, scheduler, epoch: int, epochs: int, *,
                             start_batch=0, validation_batches=(), validate=None):
@@ -464,6 +485,8 @@ class Train:
             sample_counts.update(example.get("sample_kind", ()))
 
             if batch_num % gradient_accum_steps == 0:
+                if self._freeze_schedule is not None:
+                    self._freeze_schedule.update(epoch, batch_num, train_batches_count, self.logger.log)
                 group_start = batch_num + 1
                 group_end = min(batch_num + gradient_accum_steps, train_batches_count)
                 group_loss = 0.0
@@ -567,10 +590,10 @@ class Train:
             self.resume_progress = None
         # Workers inherit this before the first training batch, also on resume.
         train_loader.dataset.window_start_epoch = self.start_epoch
-        val_loss, bce_loss, dice_loss = self.get_valid_loss(valid_loader)
+        val_loss = self._validation_metric(valid_loader, "Initial metrics - ")
         best_metric = self._ensure_best_checkpoint(scheduler, best_metric, val_loss)
-
-        self.logger.log(f"Initials metrics - valid_loss: {val_loss:.5f} | BCE: {bce_loss:.5f} | Dice: {dice_loss:.5f}")
+        if best_metric is None:
+            patience_counter = 0
 
         start_batch = 0
         if self.resume_progress:
@@ -583,18 +606,23 @@ class Train:
                 torch.cuda.set_rng_state(progress["cuda_rng_state"].cpu(), self.model.device)
             self.logger.log(f"Resuming epoch {self.start_epoch + 1}/{epochs} at batch {start_batch + 1}/{batch_count}")
 
+        last_scored_epoch = self.start_epoch if start_batch else None
+
         def validate(epoch, completed_batches):
-            nonlocal best_metric, patience_counter
+            nonlocal best_metric, patience_counter, last_scored_epoch
             intermediate = completed_batches < batch_count
-            # An extra validation iterator consumes a CPU RNG draw for worker seeds.
-            with torch.random.fork_rng(devices=[], enabled=intermediate):
-                val_loss, bce_loss, dice_loss = self.get_valid_loss(valid_loader)
             position = ""
             if validation_batches:
                 position = f"epoch {epoch + 1}/{epochs}, batch {completed_batches}/{batch_count} | "
-            self.logger.log(f"{position}valid_loss: {val_loss:.5f} | BCE: {bce_loss:.5f} | Dice: {dice_loss:.5f}")
-
-            if val_loss < best_metric:
+            # An extra validation iterator consumes a CPU RNG draw for worker seeds.
+            with torch.random.fork_rng(devices=[], enabled=intermediate):
+                val_loss = self._validation_metric(valid_loader, position)
+            if val_loss is None:
+                return
+            if last_scored_epoch != epoch:
+                patience_counter += 1
+                last_scored_epoch = epoch
+            if best_metric is None or val_loss < best_metric:
                 patience_counter = 0
                 best_metric = val_loss
                 progress = None
@@ -613,8 +641,6 @@ class Train:
                 self.logger.log(f"Saved best: {best_metric:.3f} ({metric})")
 
         for i in range(self.start_epoch, epochs):
-            if not start_batch:
-                patience_counter += 1
             self._run_training_epoch(train_loader, scheduler, i, epochs, start_batch=start_batch,
                                      validation_batches=validation_batches, validate=validate)
             validate(i, batch_count)
@@ -630,20 +656,19 @@ class Train:
             if patience_counter >= patience:
                 break
 
-        self.logger.log(f"=== Saved best: {best_metric:.3f} ===")
+        if best_metric is None:
+            self.logger.log("Training ended without a finite validation score.")
+        else:
+            self.logger.log(f"=== Saved best: {best_metric:.3f} ===")
 
+    @torch.no_grad()
     def get_valid_loss(self, dataset: DataLoader):
         self.model.eval()
-
-        with torch.no_grad():
-            epoch_loss = torch.zeros((), device=self.model.device)
-            epoch_bce_loss = torch.zeros((), device=self.model.device)
-            epoch_dice_loss = torch.zeros((), device=self.model.device)
-            epoch_dice_count = 0
-            valid_examples_count = 0
+        rows, counts, sample_ids = [], [], []
+        try:
             for example in tqdm(dataset, desc="valid", unit="batch"):
                 with self.autocast_context():
-                    example_loss, bce_loss, dice_loss = self.model.get_example_loss(
+                    metrics = self.model.get_example_loss(
                         example["drawing"],
                         example["search_mask"],
                         example["hatch"],
@@ -651,27 +676,33 @@ class Train:
                     )
 
                 batch_size = example["drawing"].shape[0]
-                valid_examples_count += batch_size
-                epoch_loss += example_loss.detach() * batch_size
-                epoch_bce_loss += bce_loss.detach() * batch_size
                 target_pixels = (
                     example["target"] * example["search_mask"]
                 ).sum(dim=(1, 2, 3))
                 positive_examples = int((target_pixels > 0).sum().item())
-                epoch_dice_loss += dice_loss.detach() * positive_examples
-                epoch_dice_count += positive_examples
+                rows.append(torch.stack(metrics))
+                counts.append((batch_size, batch_size, positive_examples))
+                sample_ids.append(example.get("sample_ids"))
+        finally:
+            self.model.train()
+            if self._freeze_schedule is not None:
+                self._freeze_schedule.restore_training_modes()
 
-            average_loss = (epoch_loss / valid_examples_count).item()
-            average_bce_loss = (epoch_bce_loss / valid_examples_count).item()
-            average_dice_loss = (
-                (epoch_dice_loss / epoch_dice_count).item()
-                if epoch_dice_count > 0
-                else 0.0
-            )
-
-        self.model.train()
-
-        return average_loss, average_bce_loss, average_dice_loss
+        if not rows:
+            raise _InvalidValidation("empty validation dataset")
+        # Inspect the small per-batch results with one transfer from the GPU.
+        values = torch.stack(rows).to(device="cpu", dtype=torch.float64)
+        invalid = (~values.isfinite().all(dim=1)).nonzero().flatten().tolist()
+        if invalid:
+            details = []
+            for i in invalid:
+                loss, bce, dice = values[i].tolist()
+                ids = f", sample IDs={sample_ids[i]}" if sample_ids[i] is not None else ""
+                details.append(f"batch {i + 1}{ids} (valid_loss={loss}, BCE={bce}, Dice={dice})")
+            raise _InvalidValidation("non-finite validation metrics: " + "; ".join(details))
+        weights = torch.tensor(counts, dtype=torch.float64, device="cpu")
+        averages = (values * weights).sum(dim=0) / weights.sum(dim=0).clamp_min(1)
+        return tuple(averages.tolist())
 
     def train_one_example(self, example: dict[str, torch.Tensor]):
         if self.config.training.loss == "bce_dice":
