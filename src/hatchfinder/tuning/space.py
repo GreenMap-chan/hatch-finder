@@ -12,6 +12,7 @@ from pydantic import Field, JsonValue, TypeAdapter, model_validator
 
 from ..config import Config, ImageAugmentationOverrides, StrictModel, load_config
 from ..train import Train, UNSET
+from .conditions import BRANCH_PATHS, INHERITED_SWITCHES, LEVEL_LISTS, TRANSFORMERS, conditions, effective_value
 
 
 def value_key(value) -> str:
@@ -87,6 +88,13 @@ class Parameter(StrictModel):
         index = round(offset)
         if 0 <= index < self.size and self.at(index) == value:
             return index
+        return None
+
+    def encode(self, value):
+        if self.size is not None:
+            return self.index(value)
+        if type(value) in (int, float) and self.range.min <= value <= self.range.max:
+            return value
         return None
 
     def check_field(self, adapter: TypeAdapter, path: str):
@@ -175,7 +183,7 @@ def _freeze_duration(rules, name):
     return 0.0
 
 
-def _field(config: Config, parts: tuple):
+def _field_adapter(config: Config, parts: tuple):
     node, annotation = config, Config
     for i, part in enumerate(parts):
         if node is None and parts[:i] in (("augmentation", "drawing"), ("augmentation", "hatch")):
@@ -183,7 +191,7 @@ def _field(config: Config, parts: tuple):
         try:
             if isinstance(node, StrictModel):
                 annotation = type(node).model_fields[part].rebuild_annotation()
-                node = getattr(node, part)
+                node = getattr(node, part, None)
                 continue
             if get_origin(annotation) is Annotated:
                 annotation = get_args(annotation)[0]
@@ -194,13 +202,28 @@ def _field(config: Config, parts: tuple):
                 node = _freeze_duration(node, part)  # training.freeze_epochs is the config's dynamic map.
             elif isinstance(node, (tuple, list)) and isinstance(part, int):
                 annotation = get_args(annotation)[0]
-                node = node[part]
+                if part >= len(node) and parts[:i] in LEVEL_LISTS:
+                    # The baseline can disable this list. Its item schema still
+                    # validates child domains before any trial enables the branch.
+                    node = annotation.model_construct()
+                else:
+                    node = node[part]
             else:
                 raise KeyError(part)
         except (TypeError, KeyError, IndexError, StopIteration):
             raise ValueError(f"unknown parameter path: {parts}") from None
-    adapter = TypeAdapter(annotation)
-    return adapter.dump_python(node, mode="json"), adapter
+    return TypeAdapter(annotation)
+
+
+def _read(node, parts):
+    for part in parts:
+        if isinstance(node, dict):
+            node = node.get(part)
+        elif isinstance(node, list) and isinstance(part, int) and part < len(node):
+            node = node[part]
+        else:
+            return None
+    return node
 
 
 class SearchSpace:
@@ -224,7 +247,6 @@ class SearchSpace:
         self.base["runtime"] = base.runtime.model_dump(mode="json", exclude_none=True)
         self.parameters = settings.parameters
         self.parts = {}
-        self.baseline = {}
         sections = {"training", "model", "augmentation", "data", "runtime"}
         fixed = {"training.checkpoint_path", "training.load_model_path", "training.load_new_model_config",
                  "training.seed", "augmentation.seed", "data.dataset", "runtime.device"}
@@ -233,34 +255,143 @@ class SearchSpace:
                 parts = _parts(path)
                 if len(parts) < 2 or parts[0] not in sections or path in fixed:
                     raise ValueError(f"{path} cannot vary within a study")
-                if any(parts[:len(other)] == other or other[:len(parts)] == parts for other in self.parts.values()):
-                    raise ValueError(f"duplicate or overlapping search path: {path}")
+                for other in self.parts.values():
+                    parent, child = sorted((parts, other), key=len)
+                    if child[:len(parent)] == parent and (child == parent or parent not in BRANCH_PATHS):
+                        raise ValueError(f"duplicate or overlapping search path: {path}")
                 if parts[0] == "model" and source and not base.training.load_new_model_config:
                     if not re.fullmatch(r"model\.(hatch_transformers|transformers)\[\d+\]\.dropout", path):
                         raise ValueError(f"set training.load_new_model_config: true to tune {path} from weights")
                 self.parts[path] = parts
-                self.baseline[path], adapter = _field(base, parts)
-                param.check_field(adapter, path)
+                param.check_field(_field_adapter(base, parts), path)
+        self.names = {parts: path for path, parts in self.parts.items()}
+        self.guards = {path: tuple(conditions(parts)) for path, parts in self.parts.items()}
+        self.sampling_order = self._sampling_order()
+        self.has_section_choices = any(parts in BRANCH_PATHS for parts in self.parts.values())
+        self.baseline = self.project({})
 
-    def config(self, point: dict) -> Config:
+    def _sampling_order(self):
+        # A controller can itself be set by a whole-section categorical choice.
+        owner = {self.parts[path]: i for i, param in enumerate(self.parameters) for path in param.paths}
+        dependencies = []
+        for i, param in enumerate(self.parameters):
+            controls = [control for path in param.paths for control, _ in self.guards[path]]
+            controls.extend(self.parts[path][:-1] for path in param.paths)
+            needs = {owner[ancestor] for control in controls for ancestor in owner if control[:len(ancestor)] == ancestor}
+            dependencies.append(needs - {i})
+        order = []
+        while len(order) < len(dependencies):
+            ready = next((i for i, needs in enumerate(dependencies) if i not in order and needs.issubset(order)), None)
+            if ready is None:
+                raise ValueError("linked search paths have circular branch dependencies; use separate parameters")
+            order.append(ready)
+        return [self.parameters[i] for i in order]
+
+    def _value(self, parts, point):
+        for n in range(len(parts), 0, -1):
+            name = self.names.get(parts[:n])
+            if name in point:
+                return _read(point[name], parts[n:])
+        if parts[:2] == ("training", "freeze_epochs") and len(parts) == 3:
+            return _freeze_duration(self.base["training"]["freeze_epochs"], parts[2])
+        return _read(self.base, parts)
+
+    def active_paths(self, parameter, point):
+        return [path for path in parameter.paths if all(
+            test(self._value(control, point)) for control, test in self.guards[path]
+        )]
+
+    def project(self, point, *, in_domain=False):
+        """Return the active trial settings, filling children of a newly enabled branch."""
+        context = dict(point)
+        result = {}
+        for parameter in self.sampling_order:
+            active = self.active_paths(parameter, context)
+            for path in active:
+                if path in context:
+                    value = context[path]
+                else:
+                    peer = next((p for p in active if p in point), None)
+                    value = point[peer] if peer else self._value(self.parts[path], context)
+                    if in_domain and parameter.encode(value) is None:
+                        value = parameter.at(0) if parameter.size is not None else parameter.range.min
+                context[path] = value
+                result[path] = value
+        return result
+
+    def encode_axis(self, parameter, active, point):
+        if any(self.parts[path] in INHERITED_SWITCHES for path in active):
+            # A linked peer may distinguish None and True even if an image-specific
+            # augmentation switch inherits True. Match the candidate at each path.
+            for i, candidate in enumerate(parameter.values):
+                if all(value_key(effective_value(self.parts[path], point[path])) ==
+                       value_key(effective_value(self.parts[path], candidate)) for path in active):
+                    return i
+            return None
+        value = point[active[0]]
+        if any(value_key(point[path]) != value_key(value) for path in active[1:]):
+            return None
+        return parameter.encode(value)
+
+    def key(self, point):
+        active = self.project(point)
+        signature = {path: effective_value(self.parts[path], value) for path, value in active.items()}
+        if not self.has_section_choices:
+            return value_key(signature)
+        # Two section alternatives may differ only inside a disabled branch or in
+        # a field overwritten by a separate axis. Compare their effective settings.
+        data = self._config_data(active)
+
+        def effective(parts, value):
+            if isinstance(value, dict):
+                return {k: effective((*parts, k), v) for k, v in value.items()
+                        if all(test(_read(data, control)) for control, test in conditions((*parts, k)))}
+            if isinstance(value, list):
+                return [effective((*parts, i), v) for i, v in enumerate(value)]
+            return effective_value(parts, value)
+
+        for path in active:
+            parts = self.parts[path]
+            if parts in BRANCH_PATHS:
+                signature[path] = effective(parts, _read(data, parts))
+        return value_key(signature)
+
+    def _config_data(self, active):
         data = deepcopy(self.base)
         # A child freeze rule may explicitly keep its original duration when its parent changes.
-        for path in sorted(point, key=lambda p: p.count(".")):
-            value = point[path]
+        for path in sorted(active, key=lambda p: (len(self.parts[p]), p.count("."))):
+            value = active[path]
             parts = self.parts[path]
             if parts[:2] == ("training", "freeze_epochs") and len(parts) == 3:
                 rules = data["training"]["freeze_epochs"]
                 if value != _freeze_duration(rules, parts[2]):
                     rules[parts[2]] = value
                 continue
-            if value_key(value) == value_key(self.baseline[path]):
+            if value_key(value) == value_key(_read(data, parts)):
                 continue
             node = data
             for part in parts[:-1]:
                 if node[part] is None:
                     node[part] = {}
                 node = node[part]
-            node[parts[-1]] = value
+            node[parts[-1]] = deepcopy(value)
+        attention = data["model"]["cross_attention"]
+        if not attention.get("levels"):
+            attention["hatch_scales"] = [1.0]
+        for levels in TRANSFORMERS:
+            for block in _read(data, levels):
+                if block.get("window_size") is None:
+                    block["global_downsample"] = None
+        training = data["training"]
+        if not data["model"]["pixel_correlation"].get("enabled") and (
+            training["eta_min"] > training["learning_rate"] * training["pixel_correlation_lr_multiplier"]
+        ):
+            # With no such optimizer group the trainer uses multiplier 1.
+            training["pixel_correlation_lr_multiplier"] = 1.0
+        return data
+
+    def config(self, point: dict) -> Config:
+        data = self._config_data(self.project(point))
         config = Config.model_validate(data)
         if config.model.pixel_correlation.enabled and config.training.batch_size != 1:
             raise ValueError("pixel correlation requires training.batch_size=1")

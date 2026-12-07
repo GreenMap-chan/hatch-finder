@@ -5,19 +5,20 @@ from typing import Literal
 
 import optuna
 
-from .space import Parameter, SearchSpace, TuneSettings, value_key
+from .space import Parameter, SearchSpace, TuneSettings
 
 
 @dataclass
 class Trial:
     number: int
     params: dict
-    status: Literal["pending", "running", "completed", "failed"] = "pending"
+    status: Literal["pending", "running", "completed", "failed", "skipped"] = "pending"
     device: int | str | None = None
     initial_valid_loss: float | None = None
     best_valid_loss: float | None = None
     best_epoch: float | None = None
     error: str | None = None
+    duplicate_of: int | None = None
 
 
 def _update(point: dict, parameter: Parameter, value) -> dict:
@@ -54,43 +55,63 @@ class Search:
     def ask(self, trials: list[Trial]) -> dict | None:
         if not trials:
             return self.space.baseline.copy()
-        seen = {value_key(trial.params): trial for trial in trials}
+        seen = {}
+        # Older studies recorded dormant fields. Keep their best observation for
+        # search, and keep every original trial in the study and its reports.
+        for trial in trials:
+            if trial.status == "skipped":
+                continue
+            key = self.space.key(trial.params)
+            existing = seen.get(key)
+            if existing is None or existing.status == "failed" or (trial.status == "completed" and
+                    (existing.status != "completed" or trial.best_valid_loss < existing.best_valid_loss)):
+                seen[key] = trial
         if self.settings.algorithm == "coordinate":
-            return self._coordinate(trials[0], seen)
+            return self._coordinate(seen[self.space.key(trials[0].params)], seen)
 
         # A persisted reservation is a draw, independent of how often the scheduler polls.
         rng = random.Random(f"{self.settings.seed}:{len(trials)}")
         if self.settings.algorithm == "tpe":
-            candidate = self._tpe(trials, seen, rng)
+            candidate = self._tpe(seen, rng)
             if candidate is not None:
                 return candidate
         if self.settings.algorithm == "evolution":
-            population = [t for t in trials if t.status == "completed" and self._encoded(t.params) is not None]
+            population = [t for t in seen.values() if t.status == "completed" and self._encoded(t.params) is not None]
             count = self.settings.evolution.population_size
             if len(population) >= count:
                 population = sorted(population, key=lambda t: t.best_valid_loss)[:count]
-                mutable = [p for p in self.parameters if p.size != 1]
                 for _ in range(32):
-                    if not mutable:
-                        break
                     parents = rng.sample(population, min(2, len(population)))
-                    point = min(parents, key=lambda t: t.best_valid_loss).params.copy()
-                    changes = [p for p in mutable if rng.random() < self.settings.evolution.mutation_probability]
-                    for p in changes or [rng.choice(mutable)]:
-                        point = _update(point, p, _sample(p, rng, point[p.paths[0]]))
-                    if value_key(point) not in seen:
+                    point = self.space.project(min(parents, key=lambda t: t.best_valid_loss).params)
+                    mutable = [p for p in self.space.sampling_order if p.size != 1 and self.space.active_paths(p, point)]
+                    if not mutable:
+                        continue
+                    changes = {p.paths[0] for p in mutable if rng.random() < self.settings.evolution.mutation_probability}
+                    if not changes:
+                        changes.add(rng.choice(mutable).paths[0])
+                    for p in self.space.sampling_order:
+                        active = self.space.active_paths(p, point)
+                        inherited = next((path for path in active if path in point), None)
+                        if active and (p.paths[0] in changes or inherited is None):
+                            point = _update(point, p, _sample(p, rng, point.get(inherited)))
+                    point = self.space.project(point)
+                    if self.space.key(point) not in seen:
                         return point
-        return self._random_unseen(trials, seen, rng)
+        return self._random_unseen(seen, rng)
 
     def _coordinate(self, incumbent, seen):
         axis = 0
         while axis < len(self.parameters):
             parameter = self.parameters[axis]
+            current = self.space.project(incumbent.params)
+            if not self.space.active_paths(parameter, current):
+                axis += 1
+                continue
             best = incumbent
             waiting = incumbent.status in {"pending", "running"}
             for i in range(parameter.size):
-                point = _update(incumbent.params, parameter, parameter.at(i))
-                trial = seen.get(value_key(point))
+                point = self.space.project(_update(current, parameter, parameter.at(i)), in_domain=True)
+                trial = seen.get(self.space.key(point))
                 if trial is None:
                     return point
                 waiting |= trial.status in {"pending", "running"}
@@ -111,26 +132,25 @@ class Search:
     def _encoded(self, point: dict) -> dict | None:
         """A baseline outside the proposed domains still participates in the final ranking."""
         encoded = {}
+        point = self.space.project(point)
         for p in self.parameters:
-            name = p.paths[0]
-            value = point[name]
-            if any(value_key(point[path]) != value_key(value) for path in p.paths[1:]):
+            active = [path for path in p.paths if path in point]
+            if not active:
+                continue
+            value = self.space.encode_axis(p, active, point)
+            if value is None:
                 return None
-            if p.size is not None:
-                value = p.index(value)
-                if value is None:
-                    return None
-            elif type(value) not in (int, float) or not p.range.min <= value <= p.range.max:
-                return None
-            encoded[name] = value
+            encoded[p.paths[0]] = value
         return encoded
 
-    def _random_unseen(self, trials, seen, rng):
-        if all(p.size is not None for p in self.parameters):
+    def _random_unseen(self, seen, rng):
+        if not self.space.has_section_choices and not any(self.space.guards.values()) and all(
+            p.size is not None for p in self.parameters
+        ):
             # Pick an unused mixed-radix index without building the Cartesian product.
             total = math.prod(p.size for p in self.parameters)
             used = set()
-            for trial in trials:
+            for trial in seen.values():
                 encoded = self._encoded(trial.params)
                 if encoded is not None:
                     rank = 0
@@ -149,16 +169,30 @@ class Search:
                 rank, i = divmod(rank, p.size)
                 point.update(dict.fromkeys(p.paths, p.at(i)))
             return point
-        for _ in range(128):
-            point = {}
-            for p in self.parameters:
-                point.update(dict.fromkeys(p.paths, _sample(p, rng)))
-            if value_key(point) not in seen:
-                return point
-        return None
+        # Walk only active axes. Visiting finite alternatives lazily also finds
+        # the last unseen combination without enumerating dormant dimensions.
+        def visit(axis, point):
+            if axis == len(self.space.sampling_order):
+                return self.space.project(point) if self.space.key(point) not in seen else None
+            p = self.space.sampling_order[axis]
+            if not self.space.active_paths(p, point):
+                return visit(axis + 1, point)
+            if p.size is None:
+                choices = (_sample(p, rng) for _ in range(128))
+            else:
+                size = p.size
+                start = rng.randrange(size)
+                choices = (p.at((start + i) % size) for i in range(size))
+            for value in choices:
+                candidate = visit(axis + 1, _update(point, p, value))
+                if candidate is not None:
+                    return candidate
+            return None
 
-    def _tpe(self, trials, seen, rng):
-        valid = [(trial, self._encoded(trial.params)) for trial in trials if trial.status != "failed"]
+        return visit(0, {})
+
+    def _tpe(self, seen, rng):
+        valid = [(trial, self._encoded(trial.params)) for trial in seen.values() if trial.status != "failed"]
         history = [(trial, params) for trial, params in valid if params is not None]
         if sum(trial.status == "completed" for trial, _ in history) < self.settings.tpe.startup_trials:
             return None  # The caller uniformly explores unseen candidates during startup.
@@ -177,14 +211,24 @@ class Search:
             state = (optuna.trial.TrialState.COMPLETE if trial.status == "completed"
                      else optuna.trial.TrialState.RUNNING)
             study.add_trial(optuna.trial.create_trial(
-                state=state, params=params, distributions=distributions, value=trial.best_valid_loss,
+                state=state, params=params, distributions={k: distributions[k] for k in params},
+                value=trial.best_valid_loss,
             ))
         for _ in range(12):
-            suggestion = study.ask(fixed_distributions=distributions)
+            suggestion = study.ask()
             point = {}
-            for p in self.parameters:
-                encoded = suggestion.params[p.paths[0]]
-                point.update(dict.fromkeys(p.paths, p.at(encoded) if p.size is not None else encoded))
-            if value_key(point) not in seen:
-                return point
+            for p in self.space.sampling_order:
+                if not self.space.active_paths(p, point):
+                    continue
+                name = p.paths[0]
+                if p.values is not None:
+                    value = p.at(suggestion.suggest_categorical(name, distributions[name].choices))
+                elif p.size is not None:
+                    value = p.at(suggestion.suggest_int(name, 0, p.size - 1))
+                else:
+                    value = suggestion.suggest_float(name, p.range.min, p.range.max, log=p.range.scale == "log")
+                point = _update(point, p, value)
+            if self.space.key(point) not in seen:
+                return self.space.project(point)
+            study.tell(suggestion, state=optuna.trial.TrialState.FAIL)
         return None

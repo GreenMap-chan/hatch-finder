@@ -56,11 +56,13 @@ def _report(root, space, trials):
     with atomic_path(root / "results.csv") as temporary, temporary.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["trial", "status", "device", "initial_valid_loss", "best_valid_loss", "best_epoch",
-                         "best_checkpoint", "error", *space.parts])
+                         "best_checkpoint", "error", "duplicate_of", *space.parts])
         for t in ranking:
             checkpoint = (_trial_dir(root, t) / "best.pt").relative_to(root) if t.status == "completed" else ""
+            params = space.project(t.params)
             writer.writerow([t.number, t.status, t.device, t.initial_valid_loss, t.best_valid_loss,
-                             t.best_epoch, checkpoint, t.error, *(json.dumps(t.params[k]) for k in space.parts)])
+                             t.best_epoch, checkpoint, t.error, t.duplicate_of,
+                             *(json.dumps(params[k]) if k in params else "" for k in space.parts)])
     if completed:
         config = space.config(completed[0].params)
         config.output.directory = config.output.directory or root / "retrain"
@@ -79,7 +81,7 @@ def _open_study(settings, original, space, signature):
         if saved["signature"] != signature:
             raise ValueError("the tuning algorithm, search settings, base config or source inputs changed; use a new output_dir")
         trials = [Trial(**t) for t in saved["trials"]]
-        if settings.max_trials < len(trials):
+        if settings.max_trials < sum(t.status != "skipped" for t in trials):
             raise ValueError("max_trials is below the number of already reserved trials")
         return trials
     snapshots = {
@@ -119,6 +121,33 @@ def _finish(directory, trial, returncode):
     print(f"Trial {trial.number} {trial.status} on {trial.device}: {detail}", flush=True)
 
 
+def _recover_reservations(root, space, trials):
+    pending = []
+    for trial in trials:
+        if trial.status in ("running", "pending"):
+            directory = _trial_dir(root, trial)
+            if (directory / "result.json").is_file():
+                _finish(directory, trial, 0)
+            else:
+                trial.status = "pending"
+                pending.append(trial)
+    if not pending:
+        return
+    # A legacy study can have multiple reservations for the same disabled branch.
+    # Reuse a completed result first, then prefer resuming an existing checkpoint.
+    reserved = {space.key(t.params): t.number for t in trials if t.status == "completed"}
+
+    def has_checkpoint(t):
+        folder = _trial_dir(root, t)
+        return (folder / "last.pt").is_file() or (folder / "best.pt").is_file()
+
+    for trial in sorted(pending, key=has_checkpoint, reverse=True):
+        kept = reserved.setdefault(space.key(trial.params), trial.number)
+        if kept != trial.number:
+            trial.status, trial.duplicate_of = "skipped", kept
+            print(f"Skipping duplicate reservation {trial.number}, using trial {kept}", flush=True)
+
+
 def _run(settings, original, space, search, devices):
     root = settings.output_dir
     signature = _signature(settings, space)
@@ -137,13 +166,7 @@ def _run(settings, original, space, search, devices):
                 print(f"Study saved. Report update deferred until the file is writable: {error}", file=sys.stderr)
             report_blocked = True
 
-    for trial in trials:
-        if trial.status in ("running", "pending"):
-            directory = _trial_dir(root, trial)
-            if (directory / "result.json").is_file():
-                _finish(directory, trial, 0)
-            else:
-                trial.status = "pending"
+    _recover_reservations(root, space, trials)
     persist()
     active = {}
     try:
@@ -162,7 +185,7 @@ def _run(settings, original, space, search, devices):
                     continue
                 trial = next((t for t in trials if t.status == "pending"), None)
                 if trial is None:
-                    if len(trials) >= settings.max_trials:
+                    if sum(t.status != "skipped" for t in trials) >= settings.max_trials:
                         break
                     point = search.ask(trials)
                     if point is None:
