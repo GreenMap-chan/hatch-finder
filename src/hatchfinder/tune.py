@@ -46,7 +46,11 @@ def _signature(settings, space):
         with path.open("rb") as stream:
             digests.append(hashlib.file_digest(stream, "sha256").hexdigest())
     # Hash equivalent architectures identically across the YAML layout migration.
-    fingerprint_base = {**space.base, "model": space.legacy_base}
+    # A disabled matcher can be re-enabled by a trial. Its saved widths and
+    # attention settings have no representation in the legacy parallel arrays.
+    model = space.base["model"]
+    dormant = any((s.get("matching") or {}).get("enabled") is False for s in model.get("levels", ()))
+    fingerprint_base = {**space.base, "model": model if dormant else space.legacy_base}
     return hashlib.sha256(value_key([immutable, fingerprint_base, digests]).encode()).hexdigest()
 
 

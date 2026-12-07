@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 
 import torch
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_serializer, model_validator
 
 
 PT_FORMAT_VERSION = 1
@@ -354,11 +354,46 @@ class HatchLevelSettings(EncoderLevelSettings):
 
 class MatchingLevelSettings(StrictModel):
     model_config = ConfigDict(validate_assignment=True)
+    enabled: bool = Field(default=True, strict=True)
     dim: int = Field(ge=0)
     feature_dim: int = Field(ge=0)
     initial_gate: float = Field(default=0.01, allow_inf_nan=False)
     lightweight: bool = False
     cross_attention: CrossAttentionBlockSettings | None = None
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def validate_switch(cls, data, handler):
+        # A disabled block may have no widths yet. Keep those fields unset
+        # so a partial architecture override can inherit its trained widths.
+        missing = set()
+        if isinstance(data, dict) and data.get("enabled") is False:
+            missing = {"dim", "feature_dim"} - data.keys()
+            data = {**dict.fromkeys(missing, 0), **data}
+        block = handler(data)
+        block.model_fields_set.difference_update(missing)
+        if block.enabled and "enabled" in block.model_fields_set and (not block.dim or not block.feature_dim):
+            raise ValueError("matching.enabled: true requires positive dim and feature_dim")
+        return block
+
+    @model_serializer(mode="wrap")
+    def serialize_switch(self, handler):
+        data = handler(self)
+        # Preserve the representation of existing configs and saved search domains.
+        if "enabled" not in self.model_fields_set:
+            data.pop("enabled", None)
+        if not self.enabled:
+            for name in ("dim", "feature_dim"):
+                if name not in self.model_fields_set:
+                    data.pop(name, None)
+        return data
+
+    def __setattr__(self, name, value):
+        if name in {"enabled", "dim", "feature_dim"}:
+            # Pydantic runs model-level checks after mutating an instance on assignment.
+            # Validate the proposed fields first so a rejected toggle leaves the block intact.
+            type(self).model_validate({**self.model_dump(exclude_unset=True), name: value})
+        super().__setattr__(name, value)
 
 
 _LEGACY_DISABLED_MATCHING = MatchingLevelSettings(dim=0, feature_dim=0)
@@ -373,14 +408,16 @@ class ModelLevelSettings(StrictModel):
     @property
     def enabled_matching(self) -> MatchingLevelSettings | None:
         # Older configs can retain widths and gate settings on a zero-width matcher.
-        return self.matching if self.matching is not None and self.matching.dim > 0 else None
+        match = self.matching
+        return match if match is not None and match.enabled and match.dim > 0 else None
 
 
 def _indexed_blocks(levels, branch, name):
     """Provide the original indexed Python view onto the same mutable block settings."""
     entries = []
     for index, stage in enumerate(levels):
-        block = getattr(getattr(stage, branch), name, None)
+        owner = stage.enabled_matching if branch == "matching" else getattr(stage, branch)
+        block = getattr(owner, name, None)
         if block is not None:
             # Location is derived from the list and is not a serialized block field.
             object.__setattr__(block, "level", index)
@@ -448,7 +485,7 @@ class ModelSettings(_SharedModelSettings):
                     if encoder.channels * block.mlp_ratio < 1:
                         raise ValueError(f"level {index}: transformer feedforward dimension must be at least 1")
             match = stage.matching
-            if match is None:
+            if match is None or not match.enabled:
                 continue
             if match.dim and not match.feature_dim:
                 raise ValueError(f"level {index}: enabled matching levels must have positive feature_dim")
@@ -468,9 +505,12 @@ class ModelSettings(_SharedModelSettings):
     def __getattr__(self, name):
         if name in LEVEL_FIELDS:
             branch, field = LEVEL_FIELDS[name]
-            return [getattr(getattr(stage, branch) or _LEGACY_DISABLED_MATCHING, field) for stage in self.levels]
+            blocks = [getattr(stage, branch) for stage in self.levels]
+            if branch == "matching":
+                blocks = [block if block is not None and block.enabled else _LEGACY_DISABLED_MATCHING for block in blocks]
+            return [getattr(block, field) for block in blocks]
         if name == "lightweight_matching_levels":
-            return [i for i, stage in enumerate(self.levels) if stage.matching is not None and stage.matching.lightweight]
+            return [i for i, stage in enumerate(self.levels) if (match := stage.enabled_matching) and match.lightweight]
         if name in ("transformers", "hatch_transformers"):
             return _indexed_blocks(self.levels, "drawing" if name == "transformers" else "hatch", "transformer")
         return super().__getattr__(name)
@@ -528,15 +568,16 @@ class ModelSettings(_SharedModelSettings):
         data["lightweight_matching_levels"] = self.lightweight_matching_levels
 
         def indexed(branch, name):
-            blocks = {i: block for i, stage in enumerate(self.levels)
-                      if (block := getattr(getattr(stage, branch), name, None)) is not None}
+            blocks = {block.level: block for block in _indexed_blocks(self.levels, branch, name)}
             old_order = getattr(self, "_legacy_block_order", {}).get(branch, ())
             indices = dict.fromkeys((*old_order, *blocks))
             return [{**blocks[i].model_dump(), "level": i} for i in indices if i in blocks]
 
         data["transformers"] = indexed("drawing", "transformer")
         data["hatch_transformers"] = indexed("hatch", "transformer")
-        data["cross_attention"] = {**self.cross_attention.model_dump(), "levels": indexed("matching", "cross_attention")}
+        attention = indexed("matching", "cross_attention")
+        data["cross_attention"] = {"hatch_scales": self.cross_attention.hatch_scales if attention else [1.0],
+                                   "levels": attention}
         return data
 
     def transfer_overrides(self) -> dict:
@@ -566,6 +607,10 @@ class ModelSettings(_SharedModelSettings):
         for stage, settings in zip(self.levels, data["levels"]):
             if stage.enabled_matching is None:
                 settings["matching"] = None
+            elif isinstance(settings.get("matching"), dict):
+                settings["matching"].pop("enabled", None)
+        if "hatch_scales" in data.get("cross_attention", {}) and not self.cross_attention.levels:
+            data["cross_attention"]["hatch_scales"] = [1.0]
         return data
 
 

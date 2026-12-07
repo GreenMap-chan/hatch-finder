@@ -166,7 +166,7 @@ class HatchFinder(nn.Module):
         sizes = {
             tuple(max(1, round(side * scale)) for side in native_size)
             for scale in self.config.model.cross_attention.hatch_scales
-        }
+        } if self.cross_attention else set()
         vectors = [None] * len(self.config.model.levels)
         tokens = {key: [] for key in self.cross_attention}
         # Native features serve FiLM and global matching, even when 1x is omitted.

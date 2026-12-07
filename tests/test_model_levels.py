@@ -140,6 +140,110 @@ class ModelLevelTests(unittest.TestCase):
         for encoder in (target.hatch_encoder, target.drawing_encoder):
             self.assertGreater(encoder.blocks[0][0].weight.grad.abs().sum().item(), 0)
 
+    def test_matching_switch_round_trips_and_disables_the_whole_runtime_branch(self):
+        on = self.base.model.with_overrides({"levels": [
+            {"matching": {"lightweight": True, "cross_attention": {"num_heads": 2}}}, {},
+        ], "cross_attention": {"hatch_scales": [.5, 1.0]}})
+        off = on.with_overrides({"levels": [{"matching": {"enabled": False}}, {}]})
+        plain = self.base.model.with_overrides({"levels": [{"matching": None}, {}]})
+        save_config(Config(model=off), self.path)
+        restored = load_config(self.path).model
+        self.assertEqual(restored.levels[0].matching.dim, 8)
+        self.assertFalse(restored.levels[0].matching.enabled)
+        self.assertEqual(restored.cross_attention.hatch_scales, [.5, 1.0])
+        self.assertEqual(restored.architecture_dict(), plain.architecture_dict())
+        self.assertEqual(restored.as_legacy_dict(), plain.as_legacy_dict())
+        again = restored.with_overrides({"levels": [{"matching": {"enabled": True}}, {}]})
+        self.assertEqual(again.architecture_dict(), on.architecture_dict())
+
+        model = HatchFinder(Config(model=restored), device="cpu").eval()
+        reference = HatchFinder(Config(model=plain), device="cpu").eval()
+        reference.load_state_dict(model.state_dict(), strict=True)
+        self.assertNotIn("0", model.hatch_projections)
+        self.assertNotIn("0", model.cross_attention)
+        sizes = []
+        handle = model.hatch_encoder.register_forward_hook(lambda _, args, out: sizes.append(args[0].shape[-2:]))
+        self.addCleanup(handle.remove)
+        inputs = (torch.randn(1, 3, 15, 17), torch.ones(1, 1, 15, 17), torch.randn(1, 3, 7, 9))
+        with torch.no_grad():
+            torch.testing.assert_close(model(*inputs), reference(*inputs), rtol=0, atol=0)
+        self.assertEqual(sizes, [(7, 9)])
+
+    def test_matching_switch_shorthand_transfer_and_invalid_activation(self):
+        disabled = ModelSettings(levels=[{**level(8), "matching": {"enabled": False}}, level(16)])
+        block = disabled.levels[0].matching
+        self.assertEqual(block.model_dump(exclude_unset=True), {"enabled": False})
+        self.assertIsNone(disabled.levels[0].enabled_matching)
+        with self.assertRaisesRegex(ValueError, "(?s)dim.*feature_dim"):
+            block.enabled = True
+        self.assertFalse(block.enabled)
+        block.dim, block.feature_dim = 8, 4
+        block.enabled = True
+        with self.assertRaisesRegex(ValueError, "positive dim and feature_dim"):
+            block.feature_dim = 0
+        self.assertEqual(block.feature_dim, 4)
+        with self.assertRaisesRegex(ValueError, "deepest matching level"):
+            self.base.model.with_overrides({"levels": [{}, {"matching": {"enabled": False}}]})
+        with self.assertRaises(ValueError):
+            self.base.model.with_overrides({"levels": [{"matching": {"enabled": "false"}}, {}]})
+        weights = self.root / "source.pt"
+        HatchFinder(self.base).save_weights(weights)
+        training = {"load_model_path": weights, "load_new_model_config": True}
+        off = Config(model={"levels": [{"matching": {"enabled": False}}, {}]}, training=training).model
+        self.assertEqual((off.levels[0].matching.dim, off.levels[0].matching.feature_dim), (8, 4))
+        HatchFinder(Config(model=off)).save_weights(weights)
+        on = Config(model={"levels": [{"matching": {"enabled": True}}, {}]}, training=training).model
+        self.assertEqual(on.architecture_dict(), self.base.model.architecture_dict())
+
+    def test_tuner_matching_switch_skips_children_and_restores_saved_settings(self):
+        parent = "model.levels[0].matching"
+        switch, dim, budget = (parent + suffix for suffix in (".enabled", ".dim", ".cross_attention.token_budget"))
+        pool, scales = "model.levels[0].hatch.pool_size", "model.cross_attention.hatch_scales"
+        self.base.model = self.base.model.with_overrides({"levels": [
+            {"matching": {"enabled": False, "cross_attention": {"num_heads": 2, "token_budget": 4}}}, {},
+        ], "cross_attention": {"hatch_scales": [.5, 1.0]}})
+        save_config(self.base, self.path)
+        space = self.space(
+            {"paths": [scales], "values": [[1.0], [.5, 1.0]]},
+            {"paths": [dim, budget], "values": [4, 8]},
+            {"paths": [pool], "values": [2, 4]},
+            {"paths": [switch], "values": [True, False]},
+        )
+        self.assertEqual(space.baseline, {switch: False})
+        self.assertEqual(space.config(space.baseline).model, self.base.model)
+        off = {switch: False, dim: 4, budget: 4, pool: 4, scales: [1.0]}
+        self.assertEqual(space.project(off), space.baseline)
+        self.assertEqual(space.key(off), space.key(space.baseline))
+        self.assertEqual(space.model_key(off), space.model_key(space.baseline))
+        on = {**off, switch: True}
+        chosen = space.config(on).model
+        self.assertEqual(chosen.levels[0].enabled_matching.dim, 4)
+        self.assertEqual(chosen.levels[0].matching.cross_attention.token_budget, 4)
+        self.assertEqual(chosen.levels[0].hatch.pool_size, 4)
+        self.assertEqual(chosen.cross_attention.hatch_scales, [1.0])
+        self.assertLess(space.parameter_count(space.config(off)), space.parameter_count(space.config(on)))
+
+    def test_tuner_enables_empty_matching_from_domains_and_keeps_deepest_active(self):
+        self.base.model.levels[0].matching = None
+        save_config(self.base, self.path)
+        prefix = "model.levels[0].matching."
+        flag = {"paths": [prefix + "enabled"], "values": [False, True]}
+        dim = {"paths": [prefix + "dim"], "range": {"min": 4, "max": 8, "step": 4}}
+        with self.assertRaisesRegex(ValueError, re.escape(prefix + "dim")):
+            self.space(flag)
+        with self.assertRaisesRegex(ValueError, re.escape(prefix + "feature_dim")):
+            self.space(flag, dim)
+        depth = {"paths": ["model.num_levels"], "values": [1, 2]}
+        space = self.space({"paths": [prefix + "feature_dim"], "values": [4]}, dim, flag, depth)
+        self.assertIsNone(space.config(space.baseline).model.levels[0].matching)
+        for n in (1, 2):
+            point = {"model.num_levels": n, prefix + "enabled": n == 2, prefix + "dim": 8}
+            match = space.config(point).model.levels[0].enabled_matching
+            self.assertEqual((match.dim, match.feature_dim), (8, 4))
+            self.assertEqual(prefix + "enabled" in space.project(point), n == 2)
+        with self.assertRaisesRegex(ValueError, "must allow true at the deepest level"):
+            self.space({**flag, "values": [False]}, depth)
+
     def test_tuner_skips_every_matching_child_when_parent_is_null(self):
         parent = "model.levels[0].matching"
         dim, feature, attention = (parent + "." + s for s in ("dim", "feature_dim", "cross_attention"))

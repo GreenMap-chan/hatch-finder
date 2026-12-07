@@ -12,14 +12,14 @@ import torch
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError, model_validator
 
 from ..config import (
-    Config, ImageAugmentationOverrides, LegacyModelSettings, ModelLevelSettings,
+    Config, ImageAugmentationOverrides, LegacyModelSettings, MatchingLevelSettings, ModelLevelSettings,
     LEGACY_LEVEL_KEYS, StrictModel, load_config,
 )
 from ..hatch_finder import HatchFinder
 from ..train import Train, UNSET
 from .conditions import (
     ATTENTION, DEPTH, HAS_ATTENTION, INHERITED_SWITCHES, LEVEL_LISTS, STAGES,
-    TRANSFORMERS, conditions, effective_value, is_branch,
+    TRANSFORMERS, conditions, effective_value, is_branch, is_matching_switch,
 )
 
 
@@ -261,18 +261,51 @@ def _read(node, parts):
     return node
 
 
+def _matcher_for_switch(index, base, axes, alternatives):
+    """Resolve the settings to use if an enabled trial starts from an empty matching block."""
+    fallback = dict(base or {})
+    for field in ("dim", "feature_dim"):
+        axis = axes.get(("matching", field))
+        if axis is not None:
+            width = axis.first_value()
+            if width == 0:
+                width = max(axis.values) if axis.values is not None else axis.at(axis.size - 1)
+            if width > 0:
+                if not fallback.get(field):
+                    fallback[field] = width
+                continue
+        elif fallback.get(field):
+            continue
+        elif alternatives and all(match and match.get(field) for match in alternatives):
+            fallback[field] = alternatives[0][field]
+            continue
+        raise ValueError(f"model.levels[{index}].matching.{field} needs a positive value to enable matching")
+    # A complete section choice may itself supply the widths.
+    example = next((match for match in alternatives if match), {})
+    return MatchingLevelSettings.model_validate({**example, **fallback, "enabled": True}).model_dump(mode="json")
+
+
 def _new_level_defaults(index: int, axes: dict, can_be_deepest: bool) -> tuple[dict, dict]:
     """Build the stage from its own domains. The schema supplies optional defaults."""
     defaults = {path: axis.first_value() for path, axis in axes.items()}
     stage = {"drawing": {}, "hatch": {}}
-    if can_be_deepest:
+    switch = axes.get(("matching", "enabled"))
+    can_enable = switch is not None and True in switch.values
+    prefix = f"model.levels[{index}]"
+    if switch is not None and can_be_deepest and not can_enable:
+        raise ValueError(f"{prefix}.matching.enabled must allow true at the deepest level")
+    if can_enable:
+        defaults[("matching", "enabled")] = True
+    if can_be_deepest or can_enable:
         stage["matching"] = {}
         # A depth-only proposal (e.g. a coordinate step) needs a usable
         # matcher. Explicitly sampled alternatives still override these values.
         def match_rank(match):
             if match is None:
                 return 0
-            usable = all(match[field] > 0 or ("matching", field) in axes for field in ("dim", "feature_dim"))
+            usable = (can_enable or match.get("enabled", True)) and all(
+                match.get(field, 0) > 0 or ("matching", field) in axes for field in ("dim", "feature_dim")
+            )
             return 2 if usable else 1
 
         if () in axes:
@@ -293,12 +326,13 @@ def _new_level_defaults(index: int, axes: dict, can_be_deepest: bool) -> tuple[d
         elif len(path) == 2:
             # Optional blocks carry their own defaults. Their children are
             # applied by project() only when their parent is enabled.
+            if path[0] == "matching" and can_enable and stage.get("matching") is None:
+                stage["matching"] = {}
             section = stage.setdefault(path[0], {})
             if section is not None:
                 section[path[1]] = deepcopy(value)
 
-    prefix = f"model.levels[{index}]"
-    if can_be_deepest and stage["matching"] is None:
+    if can_be_deepest and (stage["matching"] is None or not stage["matching"].get("enabled", True)):
         raise ValueError(f"{prefix}.matching must be available at the deepest level")
     try:
         level = ModelLevelSettings.model_validate(stage)
@@ -359,7 +393,7 @@ class SearchSpace:
                 len(v) for p in self.parameters if "model.levels" in p.paths for v in p.values or [] if isinstance(v, list)
             ])
         self.parts = {}
-        new_stage_axes = {}
+        stage_axes = {}
         sections = {"training", "model", "augmentation", "data", "runtime"}
         fixed = {"training.checkpoint_path", "training.load_model_path", "training.load_new_model_config",
                  "training.seed", "augmentation.seed", "data.dataset", "runtime.device"}
@@ -378,18 +412,34 @@ class SearchSpace:
                 self.parts[path] = parts
                 if parts != DEPTH:
                     param.check_field(_field_adapter(base, parts, legacy_model, self.max_depth), path)
-                if depth is not None and parts[:2] == STAGES and parts[2] >= self.base_depth:
-                    new_stage_axes.setdefault(parts[2], {})[parts[3:]] = param
+                if parts[:2] == STAGES and len(parts) > 2:
+                    stage_axes.setdefault(parts[2], {})[parts[3:]] = param
         self._level_defaults = list(self.base["model"].get("levels", ()))
         self._new_axis_defaults = {}
         if depth is not None:
             for index in range(self.base_depth, self.max_depth):
                 stage, choices = _new_level_defaults(
-                    index, new_stage_axes.get(index, {}), can_be_deepest=depth.encode(index + 1) is not None,
+                    index, stage_axes.get(index, {}), can_be_deepest=depth.encode(index + 1) is not None,
                 )
                 self._level_defaults.append(stage)
                 self._new_axis_defaults.update({(*STAGES, index, *path): value for path, value in choices.items()})
         self.names = {parts: path for path, parts in self.parts.items()}
+        stage_choices = next((p.values for p in self.parameters if "model.levels" in p.paths), None)
+        self._enabled_matchers = {}
+        for i, axes in stage_axes.items():
+            switch = axes.get(("matching", "enabled"))
+            if switch is None:
+                continue
+            layouts = stage_choices or [self._level_defaults]
+            can_end = (depth.encode(i + 1) is not None if depth is not None
+                       else any(len(stages) == i + 1 for stages in layouts))
+            if True not in switch.values:
+                if can_end:
+                    raise ValueError(f"model.levels[{i}].matching.enabled must allow true at the deepest level")
+                continue
+            stages = axes[()].values if () in axes else [stages[i] for stages in layouts if i < len(stages)]
+            matches = axes[("matching",)].values if ("matching",) in axes else [s.get("matching") for s in stages]
+            self._enabled_matchers[i] = _matcher_for_switch(i, _read(self._level_defaults, (i, "matching")), axes, matches)
         self.guards = {path: tuple(conditions(parts, legacy=self.legacy)) for path, parts in self.parts.items()}
         self.sampling_order, self.model_first_order, self.model_prefix_length = self._sampling_orders()
         self.has_section_choices = any(is_branch(parts) for parts in self.parts.values())
@@ -404,7 +454,7 @@ class SearchSpace:
             controls = [control for path in param.paths for control, _ in self.guards[path]]
             if HAS_ATTENTION in controls:
                 controls.extend((*STAGES, i, "matching", field) for i in range(self.max_depth)
-                                for field in ("cross_attention", "dim"))
+                                for field in ("cross_attention", "dim", "enabled"))
                 controls.append(DEPTH)
             if DEPTH in controls:
                 controls.append(STAGES)
@@ -436,15 +486,38 @@ class SearchSpace:
                 self._parameter_counts[key] = HatchFinder(config).get_model_size()
         return self._parameter_counts[key]
 
+    def _matching_on(self, index, match):
+        fallback = self._enabled_matchers[index]
+        if match is None:
+            return fallback
+        if match.get("dim") and match.get("feature_dim"):
+            return match
+        return {**match, **{k: fallback[k] for k in ("dim", "feature_dim") if not match.get(k)}}
+
     def _value(self, parts, point):
+        if is_matching_switch(parts):
+            name = self.names.get(parts)
+            if name is not None and parts[2] + 1 == self._value(DEPTH, point):
+                return True
+            if name in point:
+                return point[name]
+            match = self._value(parts[:-1], point)
+            if match is None:
+                return False
+            # Legacy dim=0 can itself be tuned back on when no flag is requested.
+            return match.get("enabled", bool(match.get("dim")) if name else True)
         for n in range(len(parts), 0, -1):
+            if (n == 4 and len(parts) > 4 and parts[:2] == STAGES and parts[3] == "matching"
+                    and parts[2] in self._enabled_matchers and self._value((*parts[:4], "enabled"), point)):
+                match = self._matching_on(parts[2], self._value(parts[:4], point))
+                return _read(match, parts[4:])
             name = self.names.get(parts[:n])
             if name in point:
                 return _read(point[name], parts[n:])
         if parts == DEPTH:
             return len(self._value(STAGES, point))
         if parts == HAS_ATTENTION:
-            return any(self._value((*STAGES, i, "matching"), point) is not None
+            return any(self._value((*STAGES, i, "matching", "enabled"), point)
                        and self._value((*STAGES, i, "matching", "dim"), point)
                        and self._value((*STAGES, i, "matching", "cross_attention"), point) is not None
                        for i in range(self._value(DEPTH, point)))
@@ -507,10 +580,17 @@ class SearchSpace:
         # Two section alternatives may differ only inside a disabled branch or in
         # a field overwritten by a separate axis. Compare their effective settings.
         data = self._config_data(active)
+        for stage in data["model"].get("levels", ()):
+            match = stage.get("matching")
+            if match is not None and not match.pop("enabled", True):
+                stage["matching"] = None
 
         def controller(path):
             if path in (DEPTH, HAS_ATTENTION):
                 return self._value(path, active)
+            if is_matching_switch(path):
+                match = _read(data, path[:-1])
+                return match is not None and match.get("enabled", True)
             return _read(data, path)
 
         def effective(parts, value):
@@ -537,11 +617,26 @@ class SearchSpace:
             levels = data["model"]["levels"]
             del levels[count:]
             levels.extend(deepcopy(self._level_defaults[self.base_depth:count]))
+        if self._enabled_matchers:
+            last = self._value(DEPTH, active) - 1
+            switch = self.names.get((*STAGES, last, "matching", "enabled"))
+            if switch is not None and last in self._enabled_matchers:
+                active = {**active, switch: True}
         # A child freeze rule may explicitly keep its original duration when its parent changes.
-        for path in sorted(active, key=lambda p: (len(self.parts[p]), p.count("."))):
+        for path in sorted(active, key=lambda p: (len(self.parts[p]), not is_matching_switch(self.parts[p]), p.count("."))):
             value = active[path]
             parts = self.parts[path]
             if parts == DEPTH:
+                continue
+            if is_matching_switch(parts):
+                stage = data["model"]["levels"][parts[2]]
+                match = stage.get("matching")
+                if value:
+                    if not match or not match.get("dim") or not match.get("feature_dim"):
+                        match = stage["matching"] = deepcopy(self._matching_on(parts[2], match))
+                    match["enabled"] = True
+                elif match is not None:
+                    match["enabled"] = False
                 continue
             if parts[:2] == ("training", "freeze_epochs") and len(parts) == 3:
                 rules = data["training"]["freeze_epochs"]
@@ -564,8 +659,9 @@ class SearchSpace:
             levels = data["model"]["levels"]
             for stage in levels:
                 match = stage.get("matching")
-                if match is not None and not match["dim"]:
+                if match is not None and "enabled" not in match and match.get("dim") == 0:
                     stage["matching"] = None
+            # Preserve the configured scales when their only block is temporarily disabled.
             has_attention = any(s.get("matching") is not None and s["matching"].get("cross_attention") is not None
                                 for s in levels)
             blocks = [s[branch]["transformer"] for s in levels for branch in ("drawing", "hatch")

@@ -136,7 +136,10 @@ Python uses the same structure, for example `config.model.levels[1].hatch.pool_s
 Each entry defaults to a matching gate of 0.01. The presets explicitly use
 `initial_gate: 1.0` on their deepest level.
 For a new model, set `matching: null` or omit the block to skip matching at an
-intermediate stage. When inheriting a trained architecture, use explicit
+intermediate stage. Set `matching.enabled: false` to disable a matcher and
+keep its widths, gate and attention settings for later reuse. A disabled block
+can also be written as `matching: {enabled: false}`. Enabling it requires
+positive `dim` and `feature_dim`. When inheriting a trained architecture, use explicit
 `null` to remove its matcher. Both encoders still compute features for deeper stages. The deepest
 stage of each model requires matching with positive `dim` and `feature_dim`.
 Older configurations with `matching.dim: 0` also load.
@@ -365,9 +368,13 @@ Parameters belonging to deeper levels or disabled
 blocks are skipped. Shortening a model drops the blocks on the omitted stages.
 To search an optional block, give its path alternatives
 such as `[null, {num_heads: 4}]` and tune its fields independently.
-For example, `model.levels[0].matching` accepts
-`values: [null, {dim: 64, feature_dim: 16}]`. A null choice skips the matching
-parameters and `hatch.pool_size` on that level.
+To toggle an existing matcher, use `paths: ["model.levels[0].matching.enabled"]`
+with `values: [true, false]`. The enabled choice uses the base settings and
+the other active search parameters. If the base has no matcher, supply
+`matching.dim` and `matching.feature_dim` in the search. Disabling matching
+also skips its child parameters and `hatch.pool_size`. The tuner keeps matching
+enabled whenever that level is the deepest in a trial. Whole-block alternatives
+such as `[null, {dim: 64, feature_dim: 16}]` are also supported.
 The saved training config contains only the levels selected for that trial.
 
 The study stores the original `tune.yaml` verbatim, a resolved `base_config.yaml`,

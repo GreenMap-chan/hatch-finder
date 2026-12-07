@@ -17,6 +17,10 @@ HAS_ATTENTION = ("model", "_has_cross_attention")
 OPTIONAL_BLOCKS = {("drawing", "transformer"), ("hatch", "transformer"), ("matching", "cross_attention")}
 
 
+def is_matching_switch(path):
+    return path[:2] == STAGES and path[3:] == ("matching", "enabled")
+
+
 def is_branch(path):
     if path[:2] == STAGES:
         return len(path) <= 4 or (len(path) == 5 and path[3:5] in OPTIONAL_BLOCKS)
@@ -49,11 +53,15 @@ def conditions(path, *, legacy=False):
         yield (ATTENTION + ("levels",) if legacy else HAS_ATTENTION), truth
     if path[:2] == STAGES and len(path) > 2:
         yield DEPTH, lambda count: path[2] < count
+        if is_matching_switch(path):
+            # The deepest stage always supplies the decoder's matching input.
+            yield DEPTH, lambda count: path[2] + 1 < count
         if (len(path) > 4 and path[3] == "matching") or path[3:] == ("hatch", "pool_size"):
             matching = (*path[:3], "matching")
-            yield matching, lambda block: block is not None
-            if path != matching + ("dim",):
-                yield matching + ("dim",), truth
+            if not is_matching_switch(path):
+                yield matching + ("enabled",), truth
+                if path != matching + ("dim",):
+                    yield matching + ("dim",), truth
         if len(path) > 5 and path[3:5] in OPTIONAL_BLOCKS:
             yield path[:5], lambda block: block is not None
     if (len(path) == 4 and path[:2] in TRANSFORMERS
