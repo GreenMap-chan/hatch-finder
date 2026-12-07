@@ -24,7 +24,8 @@ def _semantic_name(name, config):
     match = re.match(r"output_comparison.matchers\.(\d+)\.(\d+)(.*)", name)
     if match:
         index = int(match[2]) // 2
-        role = "output" if index == len(config.matcher_channels) else f"hidden.{index}"
+        depth = len(config.matcher_hidden_channels(int(match[1])))
+        role = "output" if index == depth else f"hidden.{index}"
         return f"matcher.{match[1]}.{role}{match[3]}"
     return name
 

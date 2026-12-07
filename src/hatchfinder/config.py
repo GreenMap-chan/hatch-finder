@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_seriali
 PT_FORMAT_VERSION = 1
 ResizeInterpolation = Literal["nearest", "bilinear", "bicubic", "lanczos", "random"]
 ImageSide = Annotated[int, Field(strict=True, gt=0)]
+MatcherChannel = Annotated[int, Field(strict=True, gt=0)]
 
 
 class StrictModel(BaseModel):
@@ -282,6 +283,7 @@ class LegacyModelSettings(_SharedModelSettings):
     lightweight_matching_levels: list[int] = Field(default_factory=list)
     match_dims: list[int] = Field(default_factory=lambda: [64, 128, 256])
     match_feature_dims: list[int] = Field(default_factory=lambda: [8, 16, 32])
+    match_hidden_channels: list[list[MatcherChannel] | None] | None = None
     match_gate_initial_values: list[float] = Field(
         default_factory=lambda: [0.01, 0.01, 1.0]
     )
@@ -313,6 +315,8 @@ class LegacyModelSettings(_SharedModelSettings):
         stages = [{"drawing": {}, "hatch": {}, "matching": {}} for _ in range(depth)]
         for field, (branch, name) in LEVEL_FIELDS.items():
             values = getattr(self, field)
+            if values is None:
+                continue
             if len(values) != depth:
                 raise ValueError(f"{field} must contain {depth} levels")
             for stage, value in zip(stages, values):
@@ -345,6 +349,7 @@ LEVEL_FIELDS = {
     "hatch_residual_blocks": ("hatch", "residual_blocks"),
     "match_dims": ("matching", "dim"),
     "match_feature_dims": ("matching", "feature_dim"),
+    "match_hidden_channels": ("matching", "hidden_channels"),
     "match_gate_initial_values": ("matching", "initial_gate"),
 }
 LEGACY_LEVEL_KEYS = set(LEVEL_FIELDS) | {"lightweight_matching_levels", "transformers", "hatch_transformers"}
@@ -373,6 +378,7 @@ class MatchingLevelSettings(StrictModel):
     enabled: bool = Field(default=True, strict=True)
     dim: int = Field(ge=0)
     feature_dim: int = Field(ge=0)
+    hidden_channels: list[MatcherChannel] | None = None
     initial_gate: float = Field(default=0.01, allow_inf_nan=False)
     lightweight: bool = False
     cross_attention: CrossAttentionBlockSettings | None = None
@@ -398,6 +404,8 @@ class MatchingLevelSettings(StrictModel):
         # Preserve the representation of existing configs and saved search domains.
         if "enabled" not in self.model_fields_set:
             data.pop("enabled", None)
+        if "hidden_channels" not in self.model_fields_set:
+            data.pop("hidden_channels", None)
         if not self.enabled:
             for name in ("dim", "feature_dim"):
                 if name not in self.model_fields_set:
@@ -581,6 +589,8 @@ class ModelSettings(_SharedModelSettings):
         data = self.model_dump(exclude={"levels", "cross_attention"})
         for field in LEVEL_FIELDS:
             data[field] = getattr(self, field)
+        if all(widths is None for widths in data["match_hidden_channels"]):
+            del data["match_hidden_channels"]
         data["lightweight_matching_levels"] = self.lightweight_matching_levels
 
         def indexed(branch, name):
@@ -603,13 +613,19 @@ class ModelSettings(_SharedModelSettings):
         fields, attention = selection
         old = self.as_legacy_dict()
         overrides = self.model_dump(include=set(_SharedModelSettings.model_fields), exclude_unset=True)
-        overrides.update({field: old[field] for field in fields})
+        overrides.update({field: old.get(field) for field in fields})
         if attention:
             overrides["cross_attention"] = {key: old["cross_attention"][key] for key in attention}
         return overrides
 
     def with_overrides(self, overrides: dict) -> "ModelSettings":
         return type(self).model_validate(merge_model_settings(self, overrides))
+
+    def matcher_hidden_channels(self, index: int) -> list[int]:
+        match = self.levels[index].matching
+        if match is not None and match.hidden_channels is not None:
+            return match.hidden_channels
+        return self.matcher_channels
 
     def drawing_match_dim(self, index: int) -> int:
         matching = self.levels[index].enabled_matching
@@ -620,11 +636,16 @@ class ModelSettings(_SharedModelSettings):
     def architecture_dict(self, *, exclude=None) -> dict:
         """Effective configuration for comparing weights, including legacy disabled stages."""
         data = self.model_dump(exclude=exclude)
-        for stage, settings in zip(self.levels, data["levels"]):
+        data.pop("matcher_channels", None)
+        for index, (stage, settings) in enumerate(zip(self.levels, data["levels"])):
             if stage.enabled_matching is None:
                 settings["matching"] = None
             elif isinstance(settings.get("matching"), dict):
                 settings["matching"].pop("enabled", None)
+                if stage.matching.lightweight:
+                    settings["matching"].pop("hidden_channels", None)
+                else:
+                    settings["matching"]["hidden_channels"] = self.matcher_hidden_channels(index)
         if "hatch_scales" in data.get("cross_attention", {}) and not self.cross_attention.levels:
             data["cross_attention"]["hatch_scales"] = [1.0]
         return data
@@ -785,7 +806,7 @@ class Config(StrictModel):
         if uses_legacy_levels(model):
             model = _normalize_cross_attention(model)
             attention = model.get("cross_attention")
-            if LegacyModelSettings.model_fields.keys() <= model.keys() and (
+            if (LegacyModelSettings.model_fields.keys() - {"match_hidden_channels"}) <= model.keys() and (
                 isinstance(attention, CrossAttentionConfig)
                 or isinstance(attention, dict) and CrossAttentionConfig.model_fields.keys() <= attention.keys()
             ):
@@ -809,7 +830,13 @@ def merge_model_settings(saved: ModelSettings, overrides: dict) -> dict:
     if uses_legacy_levels(overrides):
         if "levels" in overrides:
             raise ValueError("specify either model.levels or the legacy per-level settings")
-        return merge(saved.as_legacy_dict(), _normalize_cross_attention(overrides))
+        old = saved.as_legacy_dict()
+        if ("match_hidden_channels" in old and "match_hidden_channels" not in overrides
+                and isinstance(overrides.get("match_dims"), (list, tuple))):
+            depth = len(overrides["match_dims"])
+            widths = old["match_hidden_channels"]
+            old["match_hidden_channels"] = widths[:depth] + [None] * max(0, depth - len(widths))
+        return merge(old, _normalize_cross_attention(overrides))
     base = saved.model_dump()
     result = merge(base, overrides)
     if isinstance(overrides.get("levels"), (list, tuple)):

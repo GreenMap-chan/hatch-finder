@@ -13,6 +13,8 @@ INHERITED_SWITCHES = (("augmentation", "drawing", "enabled"), ("augmentation", "
 BRANCH_PATHS = (*SWITCHED, *LEVEL_LISTS, ATTENTION)
 STAGES = ("model", "levels")
 DEPTH = ("model", "num_levels")
+SHARED_MATCHER_CHANNELS = ("model", "matcher_channels")
+HAS_SHARED_MATCHER = ("model", "_has_shared_matcher")
 HAS_ATTENTION = ("model", "_has_cross_attention")
 OPTIONAL_BLOCKS = {("drawing", "transformer"), ("hatch", "transformer"), ("matching", "cross_attention")}
 
@@ -21,9 +23,13 @@ def is_matching_switch(path):
     return path[:2] == STAGES and path[3:] == ("matching", "enabled")
 
 
+def is_matcher_widths(path):
+    return path[:2] == STAGES and path[3:5] == ("matching", "hidden_channels")
+
+
 def is_branch(path):
     if path[:2] == STAGES:
-        return len(path) <= 4 or (len(path) == 5 and path[3:5] in OPTIONAL_BLOCKS)
+        return len(path) <= 4 or (len(path) == 5 and (path[3:5] in OPTIONAL_BLOCKS or is_matcher_widths(path)))
     return path in BRANCH_PATHS
 
 
@@ -51,6 +57,8 @@ def conditions(path, *, legacy=False):
                 yield levels, lambda entries, i=index: entries is not None and i < len(entries)
     if path[:3] == ATTENTION + ("hatch_scales",):
         yield (ATTENTION + ("levels",) if legacy else HAS_ATTENTION), truth
+    if path[:2] == SHARED_MATCHER_CHANNELS and not legacy:
+        yield HAS_SHARED_MATCHER, truth
     if path[:2] == STAGES and len(path) > 2:
         yield DEPTH, lambda count: path[2] < count
         if is_matching_switch(path):
@@ -64,6 +72,10 @@ def conditions(path, *, legacy=False):
                     yield matching + ("dim",), truth
         if len(path) > 5 and path[3:5] in OPTIONAL_BLOCKS:
             yield path[:5], lambda block: block is not None
+        if is_matcher_widths(path):
+            yield (*path[:4], "lightweight"), lambda lightweight: not lightweight
+            if len(path) == 6:
+                yield path[:5], lambda widths: widths is not None and path[5] < len(widths)
     if (len(path) == 4 and path[:2] in TRANSFORMERS
             or len(path) == 6 and path[:2] == STAGES and path[4] == "transformer"):
         if path[-1] == "global_downsample":

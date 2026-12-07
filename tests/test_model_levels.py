@@ -7,7 +7,9 @@ import torch
 
 from hatchfinder import Config, HatchFinder, ModelSettings, save_config
 from hatchfinder.architecture_transfer import transfer_weights
+from hatchfinder.checkpoint import convert_checkpoint_to_model
 from hatchfinder.config import load_config
+from hatchfinder.tuning.search import Search, Trial
 from hatchfinder.tuning.space import SearchSpace, TuneSettings
 
 
@@ -39,6 +41,143 @@ class ModelLevelTests(unittest.TestCase):
             base_config=self.path, output_dir=self.root, algorithm="random", devices=["cpu"],
             max_trials=8, parameters=list(parameters),
         ))
+
+    def test_matcher_hidden_layers_per_level_train_and_round_trip(self):
+        config = self.base.model.with_overrides({"levels": [
+            {"matching": {"hidden_channels": [12, 8]}}, {"matching": {"hidden_channels": [16, 8, 5]}},
+        ]})
+        model = HatchFinder(Config(model=config), device="cpu")
+        for index, expected in enumerate(([12, 8, 4], [16, 8, 5, 4])):
+            block = model.output_comparison.matchers[str(index)]
+            self.assertEqual([layer.out_channels for layer in block if isinstance(layer, torch.nn.Conv2d)], expected)
+        inputs = (torch.randn(1, 3, 15, 17), torch.ones(1, 1, 15, 17), torch.randn(1, 3, 7, 9))
+        optimizer = torch.optim.AdamW(model.parameters())
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
+        logits = model(*inputs)
+        self.assertEqual(logits.shape, (1, 1, 15, 17))
+        logits.square().mean().backward()
+        for p in model.output_comparison.parameters():
+            self.assertIsNotNone(p.grad)
+            self.assertTrue(p.grad.isfinite().all())
+        optimizer.step()
+        scheduler.step()
+        checkpoint, weights = self.root / "last.pt", self.root / "weights.pt"
+        model.save_checkpoint(optimizer, scheduler, 3, .4, 0, checkpoint)
+        convert_checkpoint_to_model(checkpoint, weights)
+        restored = HatchFinder(load_model_path=weights, device="cpu")
+        self.assertEqual(restored.config.model, config)
+        restored_optimizer = torch.optim.AdamW(restored.parameters())
+        restored_scheduler = torch.optim.lr_scheduler.StepLR(restored_optimizer, step_size=1)
+        self.assertEqual(restored.load_checkpoint(restored_optimizer, restored_scheduler, checkpoint), (4, .4, 0))
+        self.assertEqual(len(restored_optimizer.state), len(optimizer.state))
+        with torch.no_grad():
+            torch.testing.assert_close(restored.eval()(*inputs), model.eval()(*inputs), rtol=0, atol=0)
+
+    def test_width_overrides_can_inherit_be_empty_or_be_dormant(self):
+        base = self.base.model
+        overrides = base.with_overrides({"levels": [{"matching": {"hidden_channels": []}}, {}]})
+        comparison = HatchFinder(Config(model=overrides)).output_comparison
+        self.assertEqual([len(comparison.matchers[k]) for k in ("0", "1")], [1, 3])
+        self.assertEqual(overrides, ModelSettings.model_validate(overrides.as_legacy_dict()))
+        changed = overrides.with_overrides({"matcher_channels": [7, 3]})
+        self.assertEqual([changed.matcher_hidden_channels(i) for i in (0, 1)], [[], [7, 3]])
+        restored = overrides.with_overrides({"levels": [{"matching": {"hidden_channels": None}}, {}]})
+        self.assertEqual(restored.architecture_dict(), base.architecture_dict())
+        explicit = base.with_overrides({"levels": [{"matching": {"hidden_channels": [16]}}, {}]})
+        self.assertEqual(explicit.architecture_dict(), base.architecture_dict())
+        for setting in ({"enabled": False}, {"lightweight": True}):
+            stages = [{"matching": setting}, {}]
+            self.assertEqual(overrides.with_overrides({"levels": stages}).architecture_dict(),
+                             base.with_overrides({"levels": stages}).architecture_dict())
+        for invalid in ([0], [-4], [True], [4.5]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                base.with_overrides({"levels": [{"matching": {"hidden_channels": invalid}}, {}]})
+
+    def test_transferred_matcher_output_follows_its_own_level_depth(self):
+        original = self.base.model.with_overrides({"levels": [
+            {"matching": {"hidden_channels": [4]}}, {"matching": {"hidden_channels": [4, 4]}},
+        ]})
+        source = HatchFinder(Config(model=original), device="cpu")
+        with torch.no_grad():
+            source.output_comparison.matchers["1"][4].weight.fill_(.75)
+        weights = self.root / "source.pt"
+        source.save_weights(weights)
+        grown = original.with_overrides({"levels": [{}, {"matching": {"hidden_channels": [4, 4, 4]}}]})
+        target = HatchFinder(Config(model=grown), device="cpu")
+        hidden_weight = target.output_comparison.matchers["1"][4].weight.detach().clone()
+        transfer_weights(target, weights)
+        self.assertTrue(torch.equal(target.output_comparison.matchers["1"][4].weight, hidden_weight))
+        self.assertTrue(torch.equal(target.output_comparison.matchers["1"][6].weight,
+                                    source.output_comparison.matchers["1"][4].weight))
+        self.assertTrue(torch.equal(target.output_comparison.matchers["0"][2].weight,
+                                    source.output_comparison.matchers["0"][2].weight))
+
+    def test_tuner_skips_dormant_widths_and_samples_only_existing_layers(self):
+        prefix = "model.levels[0].matching."
+        widths, enabled, light = (prefix + field for field in ("hidden_channels", "enabled", "lightweight"))
+        first, second = widths + "[0]", widths + "[1]"
+        space = self.space(
+            {"paths": [second], "range": {"min": 3, "max": 7}},
+            {"paths": [first], "values": [6, 8]},
+            {"paths": [widths], "values": [[], [8], [8, 4], [8, 7]]},
+            {"paths": [enabled], "values": [True, False]}, {"paths": [light], "values": [True, False]},
+        )
+        self.assertEqual(space.config(space.baseline).model.architecture_dict(), self.base.model.architecture_dict())
+        longer = {widths: [8, 4], first: 6, second: 5}
+        self.assertEqual(space.config(longer).model.matcher_hidden_channels(0), [6, 5])
+        self.assertEqual(space.key(longer), space.key({**longer, widths: [8, 7]}))
+        for shape, active_widths in (([], set()), ([8], {first})):
+            point = {**longer, widths: shape}
+            self.assertEqual(space.project(point).keys() & {first, second}, active_widths)
+        for switch in ({enabled: False}, {light: True}):
+            point = {**longer, **switch}
+            self.assertFalse(space.project(point).keys() & {widths, first, second})
+            self.assertEqual(space.key(point), space.key(switch))
+
+    def test_shared_matcher_and_local_search_resolve_to_effective_widths(self):
+        self.base.model.levels[1].matching.lightweight = True
+        save_config(self.base, self.path)
+        local, shared = "model.levels[0].matching.hidden_channels", "model.matcher_channels[0]"
+        space = self.space({"paths": [shared], "values": [12, 16]},
+                           {"paths": [local], "values": [None, [12]]})
+        self.assertEqual(space.baseline, {local: None, shared: 16})
+        inherited, explicit = {local: None, shared: 12}, {local: [12], shared: 16}
+        self.assertNotIn(shared, space.project(explicit))
+        self.assertEqual(space.config(inherited).model.architecture_dict(), space.config(explicit).model.architecture_dict())
+        self.assertEqual(space.key(inherited), space.key(explicit))
+        self.assertNotEqual(space.key(inherited), space.key(space.baseline))
+
+        self.base.model.levels[1].matching.lightweight = False
+        save_config(self.base, self.path)
+        first = local + "[0]"
+        space = self.space({"paths": [first], "values": [6, 8]}, {"paths": [shared], "values": [12, 16]})
+        model = space.config({shared: 12, first: 6}).model
+        self.assertEqual([model.matcher_hidden_channels(i) for i in range(2)], [[6], [12]])
+        self.assertEqual(space.config({shared: 12}).model.matcher_hidden_channels(0), [12])
+
+    def test_all_search_algorithms_handle_conditional_matcher_depth(self):
+        local = "model.levels[1].matching.hidden_channels"
+        for algorithm in ("random", "tpe", "coordinate", "evolution"):
+            with self.subTest(algorithm=algorithm):
+                settings = TuneSettings(
+                    base_config=self.path, output_dir=self.root, devices=["cpu"], algorithm=algorithm,
+                    max_trials=5, tpe={"startup_trials": 1}, evolution={"population_size": 2},
+                    parameters=[{"paths": [local], "values": [[16], [16, 4]]},
+                                {"paths": [local + "[1]"], "range": {"min": 3, "max": 4}}],
+                )
+                space = SearchSpace(settings)
+                search = Search(settings, space)
+                trials, widths = [], set()
+                for i in range(4):
+                    point = search.ask(trials)
+                    if point is None:
+                        break
+                    shape = tuple(space.config(point).model.matcher_hidden_channels(1))
+                    self.assertNotIn(shape, widths)
+                    self.assertEqual(local + "[1]" in point, len(shape) == 2)
+                    widths.add(shape)
+                    trials.append(Trial(i, point, "completed", best_valid_loss=1 / len(shape)))
+                self.assertEqual(widths, {(16,), (16, 3), (16, 4)})
 
     def test_partial_transfer_overlay_changes_depth_and_can_remove_a_block(self):
         base = self.base.model.with_overrides({"levels": [{}, {"hatch": {"transformer": {"num_heads": 4}}}]})

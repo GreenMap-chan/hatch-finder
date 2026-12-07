@@ -13,6 +13,7 @@ model:
         feature_dim: 8
         initial_gate: 0.01
         lightweight: false  # Use the channel-wise matcher when true.
+        hidden_channels: null  # Inherit model.matcher_channels. A list gives this dense matcher its own widths.
     - drawing:
         channels: 64
         residual_blocks: 1

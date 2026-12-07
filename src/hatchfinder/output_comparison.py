@@ -24,7 +24,8 @@ class OutputComparison(nn.Module):
         self.matchers = nn.ModuleDict({
             str(level): (
                 LightweightMatcher(config.drawing_match_dim(level), match.dim, match.feature_dim)
-                if match.lightweight else self._create_matcher(match.dim, match.feature_dim)
+                if match.lightweight
+                else self._create_matcher(match.dim, config.matcher_hidden_channels(level), match.feature_dim)
             )
             for level, stage in enumerate(config.levels) if (match := stage.enabled_matching) is not None
         })
@@ -32,12 +33,13 @@ class OutputComparison(nn.Module):
     def _create_matcher(
         self,
         match_dim: int,
+        hidden_channels: list[int],
         output_dim: int,
     ):
         layers = []
         in_channels = match_dim * 4
 
-        for out_channels in self.config.matcher_channels:
+        for out_channels in hidden_channels:
             layers.extend([
                 nn.Conv2d(
                     in_channels,

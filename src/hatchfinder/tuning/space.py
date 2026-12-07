@@ -12,14 +12,14 @@ import torch
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError, model_validator
 
 from ..config import (
-    Config, ImageAugmentationOverrides, LegacyModelSettings, MatchingLevelSettings, ModelLevelSettings,
+    Config, ImageAugmentationOverrides, LegacyModelSettings, MatcherChannel, MatchingLevelSettings, ModelLevelSettings,
     LEGACY_LEVEL_KEYS, StrictModel, load_config,
 )
 from ..hatch_finder import HatchFinder
 from ..train import Train, UNSET
 from .conditions import (
-    ATTENTION, DEPTH, HAS_ATTENTION, INHERITED_SWITCHES, LEVEL_LISTS, STAGES,
-    TRANSFORMERS, conditions, effective_value, is_branch, is_matching_switch,
+    ATTENTION, DEPTH, HAS_ATTENTION, HAS_SHARED_MATCHER, INHERITED_SWITCHES, LEVEL_LISTS, SHARED_MATCHER_CHANNELS, STAGES,
+    TRANSFORMERS, conditions, effective_value, is_branch, is_matcher_widths, is_matching_switch,
 )
 from .constraints import ArchitectureConstraints
 
@@ -241,6 +241,9 @@ def _field_adapter(config: Config, parts: tuple, legacy_model=None, max_levels=0
             if model is not None:
                 node = model.model_construct()
         try:
+            if len(parts) == 6 and i == 5 and is_matcher_widths(parts) and isinstance(part, int):
+                # The selected list, including an inherited one, determines which indices exist per trial.
+                return TypeAdapter(MatcherChannel)
             if isinstance(node, StrictModel):
                 annotation = type(node).model_fields[part].rebuild_annotation()
                 node = getattr(node, part, None)
@@ -443,6 +446,7 @@ class SearchSpace:
                 self._level_defaults.append(stage)
                 self._new_axis_defaults.update({(*STAGES, index, *path): value for path, value in choices.items()})
         self.names = {parts: path for path, parts in self.parts.items()}
+        self.tunes_shared_channels = any(parts[:2] == SHARED_MATCHER_CHANNELS for parts in self.names)
         stage_choices = next((p.values for p in self.parameters if "model.levels" in p.paths), None)
         self._enabled_matchers = {}
         for i, axes in stage_axes.items():
@@ -477,8 +481,14 @@ class SearchSpace:
                 controls.extend((*STAGES, i, "matching", field) for i in range(self.max_depth)
                                 for field in ("cross_attention", "dim", "enabled"))
                 controls.append(DEPTH)
+            if HAS_SHARED_MATCHER in controls:
+                controls.extend((*STAGES, level, "matching", field) for level in range(self.max_depth)
+                                for field in ("enabled", "dim", "lightweight", "hidden_channels"))
+                controls.append(DEPTH)
             if DEPTH in controls:
                 controls.append(STAGES)
+            if any(len(self.parts[path]) == 6 and is_matcher_widths(self.parts[path]) for path in param.paths):
+                controls.extend(path for path in owner if path[:2] == SHARED_MATCHER_CHANNELS)
             controls.extend(self.parts[path][:-1] for path in param.paths)
             needs = {owner[ancestor] for control in controls for ancestor in owner if control[:len(ancestor)] == ancestor}
             dependencies.append(needs - {i})
@@ -520,6 +530,27 @@ class SearchSpace:
         return {**match, **{k: fallback[k] for k in ("dim", "feature_dim") if not match.get(k)}}
 
     def _value(self, parts, point):
+        if parts == HAS_SHARED_MATCHER:
+            for i in range(self._value(DEPTH, point)):
+                match = (*STAGES, i, "matching")
+                if (self._value((*match, "enabled"), point) and self._value((*match, "dim"), point)
+                        and not self._value((*match, "lightweight"), point)
+                        and self._stored_value((*match, "hidden_channels"), point) is None):
+                    return True
+            return False
+        if is_matcher_widths(parts):
+            name = self.names.get(parts)
+            if len(parts) == 6 and name in point:
+                return point[name]
+            widths = self._stored_value(parts[:5], point)
+            if widths is None:
+                shared = self._stored_value(SHARED_MATCHER_CHANNELS, point)
+                widths = [point.get(self.names.get((*SHARED_MATCHER_CHANNELS, i)), value)
+                          for i, value in enumerate(shared)]
+            return _read(widths, parts[5:])
+        return self._stored_value(parts, point)
+
+    def _stored_value(self, parts, point):
         if is_matching_switch(parts):
             name = self.names.get(parts)
             if name is not None and parts[2] + 1 == self._value(DEPTH, point):
@@ -573,6 +604,10 @@ class SearchSpace:
                         value = point[peer]
                     elif parts in self._new_axis_defaults:
                         value = self._new_axis_defaults[parts]
+                    elif (len(parts) == 5 and is_matcher_widths(parts)
+                          and (self.tunes_shared_channels or None in parameter.values)):
+                        # Explicit inheritance may itself be a choice, or activate shared width axes.
+                        value = self._stored_value(parts, context)
                     else:
                         value = self._value(parts, context)
                     if in_domain and parameter.encode(value) is None:
@@ -600,18 +635,24 @@ class SearchSpace:
         signature = {path: effective_value(self.parts[path], value) for path, value in active.items()
                      if not model_only or self.parts[path][0] == "model"}
         sections = [path for path in signature if is_branch(self.parts[path])]
-        if not sections:
+        resolve_shared = self.tunes_shared_channels and not self.legacy
+        if not sections and not resolve_shared:
             return value_key(signature)
         # Two section alternatives may differ only inside a disabled branch or in
         # a field overwritten by a separate axis. Compare their effective settings.
         data = self._config_data(active)
-        for stage in data["model"].get("levels", ()):
+        dense_widths = {}
+        for i, stage in enumerate(data["model"].get("levels", ())):
             match = stage.get("matching")
             if match is not None and not match.pop("enabled", True):
                 stage["matching"] = None
+            elif match is not None and not match.get("lightweight"):
+                if match.get("hidden_channels") is None:
+                    match["hidden_channels"] = data["model"]["matcher_channels"]
+                dense_widths[i] = match["hidden_channels"]
 
         def controller(path):
-            if path in (DEPTH, HAS_ATTENTION):
+            if path in (DEPTH, HAS_ATTENTION, HAS_SHARED_MATCHER):
                 return self._value(path, active)
             if is_matching_switch(path):
                 match = _read(data, path[:-1])
@@ -629,10 +670,15 @@ class SearchSpace:
         # A legacy dim=0 axis and a null block can produce the same trial.
         for path in active:
             parts = self.parts[path]
-            if len(parts) > 4 and parts[:2] == STAGES and parts[3] == "matching" and _read(data, parts[:4]) is None:
+            if resolve_shared and (parts[:2] == SHARED_MATCHER_CHANNELS or is_matcher_widths(parts)):
+                signature.pop(path, None)
+            elif len(parts) > 4 and parts[:2] == STAGES and parts[3] == "matching" and _read(data, parts[:4]) is None:
                 signature.pop(path, None)
             elif path in sections:
                 signature[path] = effective(parts, _read(data, parts))
+        if resolve_shared:
+            # Inherited and explicit widths can describe exactly the same set of matchers.
+            signature["model.matcher_channels"] = dense_widths
         return value_key(signature)
 
     def _config_data(self, active):
@@ -668,6 +714,13 @@ class SearchSpace:
                 if value != _freeze_duration(rules, parts[2]):
                     rules[parts[2]] = value
                 continue
+            if len(parts) == 6 and is_matcher_widths(parts):
+                match = _read(data, parts[:4])
+                if match.get("hidden_channels") is None:
+                    shared = data["model"]["matcher_channels"]
+                    if shared[parts[-1]] == value:
+                        continue
+                    match["hidden_channels"] = shared.copy()
             if value_key(value) == value_key(_read(data, parts)):
                 continue
             node = data
