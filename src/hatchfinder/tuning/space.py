@@ -45,6 +45,17 @@ def _field_errors(path: str, error: ValidationError) -> str:
     return "\n".join(issues)
 
 
+def _omit_default_match_gates(value, serialized):
+    # A complete level or matcher choice can set its own gate. Preserve omission
+    # so the tuner can fill it after selecting the depth of this trial.
+    entries = zip(value, serialized) if isinstance(value, list) else [(value, serialized)]
+    for block, data in entries:
+        if isinstance(block, ModelLevelSettings):
+            block, data = block.matching, data["matching"]
+        if isinstance(block, MatchingLevelSettings) and "initial_gate" not in block.model_fields_set:
+            data.pop("initial_gate", None)
+
+
 class NumericRange(StrictModel):
     min: float = Field(allow_inf_nan=False)
     max: float = Field(allow_inf_nan=False)
@@ -123,7 +134,7 @@ class Parameter(StrictModel):
             return value
         return None
 
-    def check_field(self, adapter: TypeAdapter, path: str):
+    def check_field(self, adapter: TypeAdapter, path: str, *, role_gates: bool = False):
         domain = self.range
         if domain is not None and domain.step is None:
             # Nullable fields and fields such as imgsz can offer several input
@@ -151,7 +162,10 @@ class Parameter(StrictModel):
                 raise ValueError(f"invalid search value {sample!r} for {_field_errors(path, error)}") from error
             if self.values is None and type(value) not in (int, float):
                 raise ValueError(f"{path} requires explicit values rather than a numeric range")
-            normalized.append(adapter.dump_python(value, mode="json"))
+            serialized = adapter.dump_python(value, mode="json")
+            if role_gates:
+                _omit_default_match_gates(value, serialized)
+            normalized.append(serialized)
         if self.values is not None:
             if len({value_key(v) for v in normalized}) != len(normalized):
                 raise ValueError(f"{path}: duplicate values after training config validation")
@@ -171,6 +185,11 @@ class CoordinateOptions(StrictModel):
     min_delta: float = Field(default=0, ge=0, allow_inf_nan=False)
 
 
+class MatchingInitialGates(StrictModel):
+    intermediate: float = Field(allow_inf_nan=False)
+    deepest: float = Field(allow_inf_nan=False)
+
+
 class TuneSettings(StrictModel):
     base_config: Path
     output_dir: Path
@@ -179,6 +198,7 @@ class TuneSettings(StrictModel):
     max_trials: int | None = Field(gt=0, strict=True)
     max_attempts: int | None = Field(default=None, gt=0, strict=True)
     max_model_parameters: int | None = Field(default=None, gt=0, strict=True)
+    matching_initial_gates: MatchingInitialGates | None = None
     seed: int = 42
     resume: bool = True
     parameters: list[Parameter] = Field(min_length=1)
@@ -373,6 +393,9 @@ class SearchSpace:
             raise ValueError(f"starting weights do not exist: {source}")
         if base.training.checkpoint_path and not base.training.load_new_model_config:
             raise ValueError("new trials require fresh optimizers; use load_model_path or load_new_model_config")
+        self.matching_initial_gates = settings.matching_initial_gates
+        if self.matching_initial_gates is not None and source and not base.training.load_new_model_config:
+            raise ValueError("set training.load_new_model_config: true to change matcher initialization from weights")
         if base.data.dataset is None:
             raise ValueError("the base config must specify data.dataset")
         for split in ("train", "valid"):
@@ -431,7 +454,8 @@ class SearchSpace:
                         raise ValueError(f"set training.load_new_model_config: true to tune {path} from weights")
                 self.parts[path] = parts
                 if parts != DEPTH:
-                    param.check_field(_field_adapter(base, parts, legacy_model, self.max_depth), path)
+                    adapter = _field_adapter(base, parts, legacy_model, self.max_depth)
+                    param.check_field(adapter, path, role_gates=self.matching_initial_gates is not None)
                 if parts[:2] == STAGES and len(parts) > 2:
                     stage_axes.setdefault(parts[2], {})[parts[3:]] = param
             if settings.algorithm == "coordinate" and param.size is None:
@@ -529,7 +553,28 @@ class SearchSpace:
             return match
         return {**match, **{k: fallback[k] for k in ("dim", "feature_dim") if not match.get(k)}}
 
+    def _trial_gate(self, index, depth, point):
+        parts = (("model", "match_gate_initial_values", index) if self.legacy
+                 else (*STAGES, index, "matching", "initial_gate"))
+        for n in range(len(parts), 1, -1):
+            path = self.names.get(parts[:n])
+            if path in point:
+                override = _read(point[path], parts[n:])
+                if override is not None:
+                    return override
+                break
+        gates = self.matching_initial_gates
+        return gates.deepest if index == depth - 1 else gates.intermediate
+
     def _value(self, parts, point):
+        if self.matching_initial_gates is not None:
+            if parts[:2] == STAGES and parts[3:] == ("matching", "initial_gate"):
+                return self._trial_gate(parts[2], self._value(DEPTH, point), point)
+            if parts[:2] == ("model", "match_gate_initial_values"):
+                depth = len(self._stored_value(("model", "match_dims"), point))
+                if len(parts) == 2:
+                    return [self._trial_gate(i, depth, point) for i in range(depth)]
+                return self._trial_gate(parts[2], depth, point)
         if parts == HAS_SHARED_MATCHER:
             for i in range(self._value(DEPTH, point)):
                 match = (*STAGES, i, "matching")
@@ -731,14 +776,22 @@ class SearchSpace:
             node[parts[-1]] = deepcopy(value)
         attention = data["model"]["cross_attention"]
         if self.legacy:
+            if self.matching_initial_gates is not None:
+                dims = data["model"]["match_dims"]
+                gates = data["model"]["match_gate_initial_values"]
+                for i, width in enumerate(dims):
+                    if width and i < len(gates):
+                        gates[i] = self._trial_gate(i, len(dims), active)
             has_attention = bool(attention.get("levels"))
             blocks = [block for levels in TRANSFORMERS for block in _read(data, levels)]
         else:
             levels = data["model"]["levels"]
-            for stage in levels:
+            for i, stage in enumerate(levels):
                 match = stage.get("matching")
                 if match is not None and "enabled" not in match and match.get("dim") == 0:
                     stage["matching"] = None
+                elif self.matching_initial_gates is not None and match and match.get("enabled", True):
+                    match["initial_gate"] = self._trial_gate(i, len(levels), active)
             # Preserve the configured scales when their only block is temporarily disabled.
             has_attention = any(s.get("matching") is not None and s["matching"].get("cross_attention") is not None
                                 for s in levels)

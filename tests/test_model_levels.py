@@ -9,6 +9,7 @@ from hatchfinder import Config, HatchFinder, ModelSettings, save_config
 from hatchfinder.architecture_transfer import transfer_weights
 from hatchfinder.checkpoint import convert_checkpoint_to_model
 from hatchfinder.config import load_config
+from hatchfinder.tune import _signature
 from hatchfinder.tuning.search import Search, Trial
 from hatchfinder.tuning.space import SearchSpace, TuneSettings
 
@@ -36,11 +37,67 @@ class ModelLevelTests(unittest.TestCase):
         self.path = self.root / "base.yaml"
         save_config(self.base, self.path)
 
-    def space(self, *parameters):
+    def space(self, *parameters, **options):
         return SearchSpace(TuneSettings(
             base_config=self.path, output_dir=self.root, algorithm="random", devices=["cpu"],
-            max_trials=8, parameters=list(parameters),
+            max_trials=8, parameters=list(parameters), **options,
         ))
+
+    def test_tuner_sets_gates_at_selected_depth_and_exports_ordinary_model_config(self):
+        original = self.path.read_bytes()
+        depth, gate = "model.num_levels", "model.levels[1].matching.initial_gate"
+        stage = level(8)
+        del stage["matching"]["initial_gate"]
+        axes = [{"paths": [depth], "values": [1, 2, 3]}, {"paths": ["model.levels[2]"], "values": [stage]},
+                {"paths": [gate], "values": [0.0, .3, 1.0]}]
+        space = self.space(*axes, matching_initial_gates={"intermediate": .3, "deepest": 1.})
+        for n in (1, 2, 3):
+            trial = space.config({depth: n})
+            expected = [.3] * (n - 1) + [1.]
+            self.assertEqual(trial.model.match_gate_initial_values, expected)
+            path = self.root / "trial.yaml"
+            save_config(trial, path)
+            self.assertNotIn("matching_initial_gates", path.read_text())
+            actual = HatchFinder(load_config(path), device="cpu").heatmap_decoder.match_gates
+            for i, value in enumerate(expected):
+                self.assertAlmostEqual(actual[str(i)].item(), value)
+        self.assertEqual(space.config({depth: 3, gate: 0.}).model.match_gate_initial_values, [.3, 0., 1.])
+        self.assertEqual(original, self.path.read_bytes())
+        self.assertEqual(load_config(self.path).model.match_gate_initial_values, [1., 1.])
+        self.assertEqual(self.space(*axes).config({depth: 2}).model.match_gate_initial_values, [1., 1.])
+
+    def test_tuner_uses_explicit_gate_in_section_choices_and_skips_disabled_matching(self):
+        depth, block = "model.num_levels", "model.levels[0].matching"
+        match = {"dim": 8, "feature_dim": 4}
+        explicit = {**match, "initial_gate": .01}
+        space = self.space({"paths": [depth], "values": [1, 2]},
+                           {"paths": [block], "values": [None, match, explicit]},
+                           matching_initial_gates={"intermediate": .3, "deepest": .8})
+        values = space.parameters[1].values
+        self.assertNotIn("initial_gate", values[1])
+        self.assertEqual(values[2]["initial_gate"], .01)
+        self.assertEqual(space.config({depth: 1, block: values[1]}).model.match_gate_initial_values, [.8])
+        self.assertEqual(space.config({depth: 2, block: values[2]}).model.match_gate_initial_values, [.01, .8])
+        self.assertIsNone(space.config({depth: 2, block: None}).model.levels[0].matching)
+        self.assertEqual(space.key({depth: 2, block: values[1]}),
+                         space.key({depth: 2, block: {**values[1], "initial_gate": .3}}))
+
+    def test_tuner_gate_rule_resume_signature_and_legacy_gate_axis(self):
+        gate = "model.match_gate_initial_values[0]"
+        settings = TuneSettings(
+            base_config=self.path, output_dir=self.root, algorithm="random", devices=["cpu"], max_trials=8,
+            parameters=[{"paths": [gate], "values": [0., .3]}],
+        )
+        original = _signature(settings, SearchSpace(settings))
+        rule = {"intermediate": .3, "deepest": .8}
+        tuned = TuneSettings.model_validate({**settings.model_dump(), "matching_initial_gates": rule})
+        space = SearchSpace(tuned)
+        self.assertNotEqual(original, _signature(tuned, space))
+        self.assertEqual(space.config(space.baseline).model.match_gate_initial_values, [.3, .8])
+        self.assertEqual(space.config({gate: 0.}).model.match_gate_initial_values, [0., .8])
+        for invalid in ({"deepest": 1.}, {**rule, "deepest": float("nan")}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "matching_initial_gates"):
+                TuneSettings.model_validate({**settings.model_dump(), "matching_initial_gates": invalid})
 
     def test_matcher_hidden_layers_per_level_train_and_round_trip(self):
         config = self.base.model.with_overrides({"levels": [

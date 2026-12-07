@@ -9,6 +9,11 @@ tune:
   max_model_parameters: 30000000    # Inclusive cap on model parameters. Use null to disable.
   seed: 42                          # Search seed. Training uses the seed in base_config.
   resume: true
+  # Applied to active matchers at the depth selected for each trial.
+  # An explicit initial_gate in a search parameter takes precedence.
+  matching_initial_gates:
+    intermediate: 0.01
+    deepest: 1.0
   parameters:
     - paths: [model.num_levels]
       range: {min: 2, max: 4}
@@ -17,8 +22,6 @@ tune:
       values: [128]
     - paths: ["model.levels[3].hatch.pool_size"]
       values: [4]
-    - paths: ["model.levels[3].matching.initial_gate"]
-      values: [1.0]
     - paths: ["model.levels[3].matching.feature_dim"]
       values: [16, 32]
     - paths: [training.learning_rate]

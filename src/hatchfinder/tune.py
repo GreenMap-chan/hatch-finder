@@ -35,6 +35,8 @@ def _signature(settings, space):
     immutable = settings.model_dump(mode="json", include={"algorithm", "parameters", "seed", settings.algorithm})
     if settings.max_model_parameters is not None:
         immutable["max_model_parameters"] = settings.max_model_parameters
+    if settings.matching_initial_gates is not None:
+        immutable["matching_initial_gates"] = settings.matching_initial_gates.model_dump()
     # Protect against replacing the pretrained weights or manifests at the same path between runs.
     dataset = Path(space.base["data"]["dataset"])
     inputs = [dataset / split / "manifest.jsonl" for split in ("train", "valid")]
