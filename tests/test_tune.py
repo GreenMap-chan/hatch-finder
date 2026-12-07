@@ -5,18 +5,22 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import yaml
 import torch
 from PIL import Image
 
+from hatchfinder.config import load_config, RuntimeSettings
+from hatchfinder.hatch_finder import HatchFinder
 from hatchfinder.tune import _devices, _recover_reservations, _report, _signature, tune
 from hatchfinder.tuning.files import read_json, write_json
 from hatchfinder.tuning.search import Search, Trial
 from hatchfinder.tuning.space import Parameter, SearchSpace, load_settings
-from hatchfinder.tuning.worker import _TrialTrain, run_trial
+from hatchfinder.tuning.worker import _TrialTrain, main as worker_main, run_trial
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +50,266 @@ class TuneTests(unittest.TestCase):
         settings, _ = load_settings(self.path)
         space = SearchSpace(settings)
         return Search(settings, space), space
+
+    def test_exact_parameter_preflight_uses_shapes_and_counts_frozen_modules(self):
+        switch = "model.pixel_correlation.enabled"
+        self.spec["parameters"] = [{"paths": [switch], "values": [False, True]}]
+        _, space = self.setup_search()
+        for enabled in (False, True):
+            config = space.config({switch: enabled})
+            config.training.freeze_epochs = {"hatch_encoder": 2}
+            config.model = config.model.with_overrides({"transformers": [{"level": 2}]})
+            actual = HatchFinder(config, device="cpu").get_model_size()
+            config.runtime.device = "cuda"
+            with patch.object(RuntimeSettings, "resolve_device", side_effect=AssertionError("attempted placement")):
+                self.assertEqual(space.parameter_count(config), actual)
+            config.training.learning_rate /= 2
+            with patch("hatchfinder.tuning.space.HatchFinder", side_effect=AssertionError("recounted weights")):
+                self.assertEqual(space.parameter_count(config), actual)
+
+    def test_parameter_limit_validation_signature_and_dry_run(self):
+        self.spec["devices"] = ["cpu"]
+        search, space = self.setup_search()
+        original = _signature(search.settings, space)
+        self.spec["max_model_parameters"] = None
+        search, space = self.setup_search()
+        self.assertEqual(_signature(search.settings, space), original)
+        for invalid in (0, -1, True, 10.5, "12"):
+            self.spec["max_model_parameters"] = invalid
+            with self.assertRaisesRegex(ValueError, "max_model_parameters"):
+                self.setup_search()
+        self.spec["max_model_parameters"] = 1
+        search, space = self.setup_search()
+        self.assertNotEqual(_signature(search.settings, space), original)
+        with redirect_stdout(io.StringIO()) as output, patch("hatchfinder.tune._launch") as launch:
+            self.assertEqual(tune(self.path, dry_run=True), [])
+            launch.assert_not_called()
+        self.assertIn("over limit", output.getvalue())
+        self.assertFalse((self.root / "study").exists())
+
+    def test_attempt_limit_default_validation_and_resume_signature(self):
+        self.spec.update(devices=["cpu"], max_trials=32)
+        search, space = self.setup_search()
+        original = _signature(search.settings, space)
+        self.assertEqual(search.settings.attempt_limit, 40)
+        for invalid in (0, -1, True, 2.5, "5"):
+            self.spec["max_attempts"] = invalid
+            with self.assertRaisesRegex(ValueError, "max_attempts"):
+                self.setup_search()
+        for limit, effective in [(None, 2), (7, 7)]:
+            self.spec.update(max_trials=1, max_attempts=limit)
+            search, space = self.setup_search()
+            self.assertEqual(search.settings.attempt_limit, effective)
+            self.assertEqual(_signature(search.settings, space), original)
+            with redirect_stdout(io.StringIO()) as output:
+                tune(self.path, dry_run=True)
+            self.assertIn(f"max_attempts={effective}", output.getvalue())
+
+    def test_limit_counts_architecture_inherited_from_weights(self):
+        base_path = self.root / "base.yaml"
+        config = load_config(base_path)
+        config.model.matcher_channels = [64, 32]
+        saved_model = HatchFinder(config, device="cpu")
+        weights = self.root / "weights.pt"
+        saved_model.save_weights(weights)
+        base = yaml.safe_load(base_path.read_text())
+        base["training"]["load_model_path"] = str(weights)
+        base_path.write_text(yaml.safe_dump(base))
+        _, space = self.setup_search()
+        resolved = space.config(space.baseline)
+        self.assertEqual(resolved.model.matcher_channels, [64, 32])
+        self.assertEqual(space.parameter_count(resolved), saved_model.get_model_size())
+
+    def test_size_cap_skips_baseline_allows_exact_limit_and_preserves_budget_on_resume(self):
+        width = "model.matcher_channels[0]"
+        self.spec.update(parameters=[{"paths": [LR], "values": [0.0003, 0.0004]},
+                                     {"paths": [width], "values": [8, 32]}],
+                         max_trials=2, tpe={"startup_trials": 1})
+        _, space = self.setup_search()
+        limit = HatchFinder(space.config({width: 8}), device="cpu").get_model_size()
+        for algorithm in ("coordinate", "random", "evolution", "tpe"):
+            with self.subTest(algorithm=algorithm):
+                root = self.root / algorithm
+                self.spec.update(algorithm=algorithm, output_dir=str(root), max_model_parameters=limit)
+                self.setup_search()
+
+                def launch(directory, device, mask):
+                    config = load_config(directory / "input.yaml")
+                    self.assertEqual(config.model.matcher_channels[0], 8)
+                    write_json(directory / "result.json", {"status": "completed", "best_valid_loss": 1.0, "best_epoch": 1})
+                    return SimpleNamespace(stdin=io.BytesIO(), poll=lambda: 0)
+
+                with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,1"}), patch("torch.cuda.device_count", return_value=2), \
+                        patch("hatchfinder.tune._launch", side_effect=launch) as worker:
+                    result = tune(self.path)
+                    self.assertEqual([t.status for t in result], ["over_limit", "completed", "completed"])
+                    self.assertEqual([t.model_parameters for t in result[1:]], [limit, limit])
+                    self.assertGreater(result[0].model_parameters, limit)
+                    self.assertIsNone(result[0].device)
+                    self.assertFalse((root / "trials" / "0000").exists())
+                    self.assertIn(result[1].device, (0, 1))
+                    self.assertEqual(worker.call_count, 2)
+                    self.assertEqual(tune(self.path), result)
+                    self.assertEqual(worker.call_count, 2)
+                with (root / "results.csv").open(newline="") as stream:
+                    row = next(r for r in csv.DictReader(stream) if r["trial"] == "0")
+                self.assertEqual(row["status"], "over_limit")
+                self.assertEqual(int(row["model_parameters"]), result[0].model_parameters)
+                self.assertIn(str(limit), row["error"])
+                self.assertEqual(row["best_checkpoint"], "")
+
+    def test_oversized_fixed_architecture_exhausts_with_continuous_training_settings(self):
+        self.spec.update(devices=["cpu"], algorithm="random", max_model_parameters=1,
+                         parameters=[{"paths": [LR], "range": {"min": 0.0001, "max": 0.001}}])
+        self.setup_search()
+        with patch("hatchfinder.tune._launch") as worker:
+            result = tune(self.path)
+            self.assertEqual([t.status for t in result], ["over_limit"])
+            self.assertFalse((self.root / "study" / "trials").exists())
+            self.assertEqual(tune(self.path), result)
+            worker.assert_not_called()
+
+    def test_continuous_architecture_falls_back_to_feasible_endpoint(self):
+        path = self.root / "base.yaml"
+        base = yaml.safe_load(path.read_text())
+        base["model"]["transformers"] = [{"level": 2, "mlp_ratio": 4.0}]
+        path.write_text(yaml.safe_dump(base))
+        ratio = "model.transformers[0].mlp_ratio"
+        self.spec.update(algorithm="random", parameters=[{"paths": [ratio], "range": {"min": 1.0, "max": 1000.0}}])
+        search, space = self.setup_search()
+        cap = space.parameter_count(space.config({ratio: 1.0}))
+        history = []
+        with patch.object(search, "_continuous_rejection_limit", 2):
+            for _ in range(3):
+                point = search.ask(history)
+                count = space.parameter_count(space.config(point))
+                if count <= cap:
+                    break
+                history.append(Trial(len(history), point, "over_limit", model_parameters=count))
+            self.assertEqual(count, cap)
+            self.assertEqual(point[ratio], 1.0)
+            history.append(Trial(len(history), point, "over_limit", model_parameters=count))
+            high = search.ask(history)
+            self.assertEqual(high[ratio], 1000.0)
+            history.append(Trial(len(history), high, "over_limit", model_parameters=space.parameter_count(space.config(high))))
+            with self.assertWarnsRegex(UserWarning, "within the parameter cap"):
+                self.assertIsNone(search.ask(history))
+
+    def test_worker_oom_is_recorded_and_next_trial_runs(self):
+        self.spec.update(devices=["cpu"], algorithm="random", max_trials=2, max_attempts=3,
+                         parameters=[{"paths": [LR], "values": [0.0003, 0.0004, 0.0005, 0.0006]}])
+        self.setup_search()
+        message = "CUDA out of memory. Tried to allocate 512 MiB"
+
+        def launch(directory, device, mask):
+            with patch("sys.argv", ["worker", str(directory), "cuda"]), \
+                    patch("hatchfinder.tuning.worker.threading.Thread"), \
+                    (directory / "worker.log").open("w") as log, redirect_stderr(log):
+                worker_main()
+            return SimpleNamespace(stdin=io.BytesIO(), poll=lambda: 0)
+
+        success = {"status": "completed", "best_valid_loss": 0.2, "best_epoch": 1}
+        outcomes = [torch.cuda.OutOfMemoryError(message), success, success]
+        with patch("hatchfinder.tuning.worker.run_trial", side_effect=outcomes) as train, \
+                patch("hatchfinder.tune._launch", side_effect=launch):
+            result = tune(self.path)
+            self.assertEqual([t.status for t in result], ["failed", "completed", "completed"])
+            self.assertIn(message, result[0].error)
+            self.assertEqual(len({t.params[LR] for t in result}), 3)
+            self.assertEqual(tune(self.path), result)
+            self.assertEqual(train.call_count, 3)
+        root = self.root / "study"
+        with (root / "results.csv").open(newline="") as stream:
+            row = next(r for r in csv.DictReader(stream) if r["status"] == "failed")
+        self.assertEqual(row["error"], result[0].error)
+        self.assertEqual(float(row["elapsed_seconds"]), result[0].elapsed_seconds)
+        self.assertEqual(read_json(root / "study.json")["trials"][0]["elapsed_seconds"], result[0].elapsed_seconds)
+        self.assertIn(message, (root / "trials/0000/worker.log").read_text())
+
+    def test_two_devices_observe_attempt_limit_even_when_every_trial_fails(self):
+        self.spec.update(algorithm="random", max_trials=2, max_attempts=3,
+                         parameters=[{"paths": [LR], "range": {"min": 0.0001, "max": 0.001}}])
+        self.setup_search()
+        failed = {"status": "failed", "error": "CUDA out of memory"}
+        success = {"status": "completed", "best_valid_loss": 0.2, "best_epoch": 1}
+
+        def launch(directory, device, mask):
+            write_json(directory / "result.json", failed if int(directory.name) < 3 else success)
+            return SimpleNamespace(stdin=io.BytesIO(), poll=lambda: 0)
+
+        with patch("hatchfinder.tune._devices", return_value={0: "0", 1: "1"}), \
+                patch("hatchfinder.tune._launch", side_effect=launch) as worker:
+            with redirect_stdout(io.StringIO()) as output:
+                result = tune(self.path)
+            self.assertIn("0/2 completed, 3/3 started (max_attempts reached)", output.getvalue())
+            self.assertEqual([t.status for t in result], ["failed"] * 3)
+            self.assertEqual({t.device for t in result}, {0, 1})
+            self.assertEqual(tune(self.path), result)
+            self.assertEqual(worker.call_count, 3)
+            self.spec["max_attempts"] = 2
+            self.setup_search()
+            with self.assertRaisesRegex(ValueError, "max_attempts"):
+                tune(self.path)
+            self.spec.update(max_attempts=10, max_trials=1)
+            self.setup_search()
+            with redirect_stdout(io.StringIO()) as output:
+                tune(self.path)
+            self.assertIn("1/1 completed, 4/10 started (max_trials reached)", output.getvalue())
+            self.assertEqual(worker.call_count, 4)  # Only one result slot was open on two idle GPUs.
+            self.spec["max_trials"] = 2
+            self.setup_search()
+            with redirect_stdout(io.StringIO()) as output:
+                result = tune(self.path)
+            self.assertIn("2/2 completed, 5/10 started (max_trials reached)", output.getvalue())
+            self.assertEqual([t.status for t in result], ["failed"] * 3 + ["completed"] * 2)
+            self.assertEqual(len({t.params[LR] for t in result}), worker.call_count)
+            self.assertEqual(worker.call_count, 5)
+
+    def test_interrupted_trial_resumes_at_attempt_limit_without_charging_downtime(self):
+        self.spec.update(devices=["cpu"], max_trials=1, max_attempts=1)
+        search, space = self.setup_search()
+        study = self.root / "study"
+        folder = study / "trials" / "0000"
+        folder.mkdir(parents=True)
+        log = folder / "worker.log"
+        log.touch()
+        start = 1_700_000_000
+        os.utime(log, (start + 5, start + 5))
+        write_json(study / "study.json", {"signature": _signature(search.settings, space), "trials": [{
+            "number": 0, "params": space.baseline, "status": "running", "device": 0,
+            "started_at": start, "elapsed_seconds": 2.0,
+        }]})
+
+        def launch(directory, device, mask):
+            self.assertEqual(directory, folder)
+            self.assertEqual(read_json(study / "study.json")["trials"][0]["elapsed_seconds"], 7.0)
+            write_json(directory / "result.json", {"status": "completed", "best_valid_loss": 0.3, "best_epoch": 1})
+            return SimpleNamespace(stdin=io.BytesIO(), poll=lambda: 0)
+
+        with patch("hatchfinder.tune._launch", side_effect=launch) as worker:
+            result = tune(self.path)
+            self.assertEqual([t.status for t in result], ["completed"])
+            self.assertGreaterEqual(result[0].elapsed_seconds, 7)
+            self.assertIsNone(result[0].started_at)
+            # Loading an older finished study preserves results without inventing timings.
+            state = read_json(study / "study.json")
+            for key in ("elapsed_seconds", "started_at"):
+                del state["trials"][0][key]
+            write_json(study / "study.json", state)
+            self.assertIsNone(tune(self.path)[0].elapsed_seconds)
+            worker.assert_called_once()
+
+    def test_continuous_candidates_rejected_before_launch_use_neither_budget(self):
+        self.spec.update(devices=["cpu"], algorithm="random", max_trials=1, max_attempts=1,
+                         parameters=[{"paths": [LR], "range": {"min": 0.0001, "max": 0.001}}])
+        self.setup_search()
+        with patch.object(Search, "_continuous_rejection_limit", 2), \
+                patch("hatchfinder.tune._launch", side_effect=OSError("cannot start worker")), \
+                self.assertWarnsRegex(UserWarning, "could be started"):
+            trials = tune(self.path)
+        self.assertEqual(len(trials), 4)  # Two random draws and both domain endpoints.
+        self.assertFalse(any(t.counts_as_attempt or t.counts_towards_budget for t in trials))
+        self.assertTrue(all(t.elapsed_seconds is None for t in trials))
 
     def test_coordinate_waits_for_axis_and_revisits_first_after_improvement(self):
         search, _ = self.setup_search()
@@ -144,6 +408,11 @@ class TuneTests(unittest.TestCase):
             self.assertNotEqual(point[width], 16)
             trials.append(Trial(len(trials), point, "running"))
         self.assertIsNone(search.ask(trials))
+
+        failed = Trial(0, {switch: False, width: 16}, "failed", device=0, error="CUDA out of memory")
+        duplicate = Trial(1, {switch: False, width: 32}, "pending")
+        _recover_reservations(self.root, space, [failed, duplicate])
+        self.assertEqual((duplicate.status, duplicate.duplicate_of), ("skipped", failed.number))
 
     def test_fixed_disabled_branch_exhausts_even_with_continuous_or_huge_domain(self):
         path = "model.pixel_correlation.hidden_channels"
@@ -370,7 +639,7 @@ class TuneTests(unittest.TestCase):
             run_trial(folder, "cpu")
 
     def test_multi_device_queue_snapshot_failures_and_resume(self):
-        self.spec.update(algorithm="random", max_trials=3)
+        self.spec.update(algorithm="random", max_trials=3, max_attempts=3)
         self.setup_search()
         original = self.path.read_bytes()
         allocated, busy, peak = [], set(), []
@@ -423,7 +692,7 @@ class TuneTests(unittest.TestCase):
             state = read_json(folder / "study.json")
             state["trials"][-1].update(status="running", best_valid_loss=None)
             write_json(folder / "study.json", state)
-            self.spec["max_trials"] = 10
+            self.spec["max_attempts"] = 4
             self.setup_search()
             resumed = tune(self.path)
             self.assertEqual(allocated, [0, 1, 2, 3])

@@ -107,7 +107,10 @@ class HatchFinder(nn.Module):
             PixelCorrelation(model_config.pixel_correlation)
             if model_config.pixel_correlation.enabled else None
         )
-        self.to(config.runtime.resolve_device())
+        # A model constructed on the meta device has shapes only. The tuner
+        # can count its parameters without allocating weights or selecting a GPU.
+        if pt_data is not None or self.device.type != "meta":
+            self.to(config.runtime.resolve_device())
 
         if pt_data is not None:
             self.load_state_dict(self._get_model_state_dict(pt_data))

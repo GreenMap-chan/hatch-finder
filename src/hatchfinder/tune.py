@@ -33,6 +33,8 @@ def _devices(requested):
 
 def _signature(settings, space):
     immutable = settings.model_dump(mode="json", include={"algorithm", "parameters", "seed", settings.algorithm})
+    if settings.max_model_parameters is not None:
+        immutable["max_model_parameters"] = settings.max_model_parameters
     # Protect against replacing the pretrained weights or manifests at the same path between runs.
     dataset = Path(space.base["data"]["dataset"])
     inputs = [dataset / split / "manifest.jsonl" for split in ("train", "valid")]
@@ -56,12 +58,12 @@ def _report(root, space, trials):
     with atomic_path(root / "results.csv") as temporary, temporary.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["trial", "status", "device", "initial_valid_loss", "best_valid_loss", "best_epoch",
-                         "best_checkpoint", "error", "duplicate_of", *space.parts])
+                         "best_checkpoint", "error", "duplicate_of", "model_parameters", "elapsed_seconds", *space.parts])
         for t in ranking:
             checkpoint = (_trial_dir(root, t) / "best.pt").relative_to(root) if t.status == "completed" else ""
             params = space.project(t.params)
             writer.writerow([t.number, t.status, t.device, t.initial_valid_loss, t.best_valid_loss,
-                             t.best_epoch, checkpoint, t.error, t.duplicate_of,
+                             t.best_epoch, checkpoint, t.error, t.duplicate_of, t.model_parameters, t.elapsed_seconds,
                              *(json.dumps(params[k]) if k in params else "" for k in space.parts)])
     if completed:
         config = space.config(completed[0].params)
@@ -80,10 +82,7 @@ def _open_study(settings, original, space, signature):
         saved = read_json(state)
         if saved["signature"] != signature:
             raise ValueError("the tuning algorithm, search settings, base config or source inputs changed; use a new output_dir")
-        trials = [Trial(**t) for t in saved["trials"]]
-        if settings.max_trials < sum(t.status != "skipped" for t in trials):
-            raise ValueError("max_trials is below the number of already reserved trials")
-        return trials
+        return [Trial(**t) for t in saved["trials"]]
     snapshots = {
         "tune.yaml": original,
         "base_config.yaml": yaml.safe_dump(space.base, allow_unicode=True, sort_keys=False).encode("utf-8"),
@@ -114,9 +113,11 @@ def _finish(directory, trial, returncode):
     if result.is_file():
         for key, value in read_json(result).items():
             setattr(trial, key, value)
+        trial.finish_timing(result.stat().st_mtime)
     else:
         trial.status = "failed"
         trial.error = f"worker exited with code {returncode}; see {directory / 'worker.log'}"
+        trial.finish_timing(time.time())
     detail = f"best valid_loss={trial.best_valid_loss:.6g}" if trial.status == "completed" else trial.error
     print(f"Trial {trial.number} {trial.status} on {trial.device}: {detail}", flush=True)
 
@@ -129,13 +130,21 @@ def _recover_reservations(root, space, trials):
             if (directory / "result.json").is_file():
                 _finish(directory, trial, 0)
             else:
+                if trial.started_at is not None:
+                    # A hard stop can leave a running reservation. Exclude the
+                    # downtime since its last log entry or committed checkpoint.
+                    names = ("worker.log", "validation.json", "last.pt", "best.pt", "input.yaml")
+                    files = (directory / name for name in names)
+                    last_activity = max((p.stat().st_mtime for p in files if p.is_file()), default=trial.started_at)
+                    trial.finish_timing(min(last_activity, time.time()))
                 trial.status = "pending"
                 pending.append(trial)
     if not pending:
         return
     # A legacy study can have multiple reservations for the same disabled branch.
-    # Reuse a completed result first, then prefer resuming an existing checkpoint.
-    reserved = {space.key(t.params): t.number for t in trials if t.status == "completed"}
+    # Keep terminal worker results, including OOM, before resuming a checkpoint.
+    reserved = {space.key(t.params): t.number for t in trials if t.status == "failed" and t.counts_as_attempt}
+    reserved.update({space.key(t.params): t.number for t in trials if t.status == "completed"})
 
     def has_checkpoint(t):
         folder = _trial_dir(root, t)
@@ -167,6 +176,10 @@ def _run(settings, original, space, search, devices):
             report_blocked = True
 
     _recover_reservations(root, space, trials)
+    if settings.max_trials < sum(t.counts_towards_budget for t in trials):
+        raise ValueError("max_trials is below the number of completed and reserved trials")
+    if settings.attempt_limit < sum(t.counts_as_attempt for t in trials):
+        raise ValueError("max_attempts is below the number of trials already started")
     persist()
     active = {}
     try:
@@ -183,9 +196,10 @@ def _run(settings, original, space, search, devices):
             for device, mask in devices.items():
                 if device in active:
                     continue
-                trial = next((t for t in trials if t.status == "pending"), None)
+                can_start = sum(t.counts_as_attempt for t in trials) < settings.attempt_limit
+                trial = next((t for t in trials if t.status == "pending" and (t.counts_as_attempt or can_start)), None)
                 if trial is None:
-                    if sum(t.status != "skipped" for t in trials) >= settings.max_trials:
+                    if not can_start or sum(t.counts_towards_budget for t in trials) >= settings.max_trials:
                         break
                     point = search.ask(trials)
                     if point is None:
@@ -193,22 +207,38 @@ def _run(settings, original, space, search, devices):
                     trial = Trial(len(trials), point)
                     trials.append(trial)
                 progress = True
-                directory = _trial_dir(root, trial)
-                directory.mkdir(parents=True, exist_ok=True)
-                trial.device, trial.status = device, "running"
-                persist()  # Reserve before launching so a crash cannot lose or duplicate this proposal.
                 try:
                     config = space.config(trial.params)
+                    limit = settings.max_model_parameters
+                    if limit is not None:
+                        trial.model_parameters = space.parameter_count(config)
+                        if trial.model_parameters > limit:
+                            trial.status = "over_limit"
+                            trial.error = f"{trial.model_parameters} parameters exceed max_model_parameters={limit}"
+                except (ValueError, OSError, RuntimeError, OverflowError, AssertionError) as error:
+                    trial.status, trial.error = "failed", f"{type(error).__name__}: {error}"
+                if trial.status in {"over_limit", "failed"}:
+                    print(f"Trial {trial.number} {trial.status}: {trial.error}", flush=True)
+                    persist()
+                    continue
+                directory = _trial_dir(root, trial)
+                previous_device = trial.device
+                trial.device, trial.status, trial.started_at = device, "running", time.time()
+                persist()  # Reserve before launching so a crash cannot lose or duplicate this proposal.
+                try:
+                    directory.mkdir(parents=True, exist_ok=True)
                     config.output.directory = directory
                     config.runtime.device = "cpu" if device == "cpu" else "cuda"
                     with atomic_path(directory / "input.yaml") as temporary:
                         save_config(config, temporary)
                     active[device] = (trial, _launch(directory, device, mask))
-                    print(f"Trial {trial.number} on {device}: {trial.params}", flush=True)
                 except (ValueError, OSError) as error:
-                    trial.status, trial.error = "failed", str(error)
+                    trial.device, trial.started_at = previous_device, None
+                    trial.status, trial.error = "failed", f"{type(error).__name__}: {error}"
                     print(f"Trial {trial.number} failed: {error}", file=sys.stderr, flush=True)
                     persist()
+                    continue
+                print(f"Trial {trial.number} on {device}: {trial.params}", flush=True)
             if not progress:
                 if not active:
                     break
@@ -217,13 +247,31 @@ def _run(settings, original, space, search, devices):
         for _, process in active.values():
             if process.poll() is None:
                 process.terminate()
-        for _, process in active.values():
+        for trial, process in active.values():
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
             process.stdin.close()
+            directory = _trial_dir(root, trial)
+            if (directory / "result.json").is_file():
+                _finish(directory, trial, process.returncode)
+            else:
+                trial.finish_timing(time.time())
+                trial.status = "pending"
+        if active:
+            persist()
+    completed = sum(t.status == "completed" for t in trials)
+    started = sum(t.counts_as_attempt for t in trials)
+    if completed >= settings.max_trials:
+        reason = "max_trials reached"
+    elif started >= settings.attempt_limit:
+        reason = "max_attempts reached"
+    else:
+        reason = "no more candidates from the search"
+    print(f"Study finished: {completed}/{settings.max_trials} completed, "
+          f"{started}/{settings.attempt_limit} started ({reason}).", flush=True)
     return trials
 
 
@@ -231,12 +279,17 @@ def tune(config_path: Path | str, *, dry_run: bool = False) -> list[Trial]:
     """Run or resume a study; dry_run validates its inputs without starting workers."""
     settings, original = load_settings(Path(config_path).resolve())
     space = SearchSpace(settings)
-    space.config(space.baseline)
+    baseline = space.config(space.baseline)
     devices = _devices(settings.devices)
     search = Search(settings, space)
     if dry_run:
-        print(f"{settings.algorithm}, devices={settings.devices}, max_trials={settings.max_trials}")
+        print(f"{settings.algorithm}, devices={settings.devices}, max_trials={settings.max_trials}, "
+              f"max_attempts={settings.attempt_limit}")
         print(f"Baseline: {space.baseline}")
+        if settings.max_model_parameters is not None:
+            count = space.parameter_count(baseline)
+            decision = "over limit" if count > settings.max_model_parameters else "within limit"
+            print(f"Baseline parameters: {count} ({decision}, max_model_parameters={settings.max_model_parameters})")
         return []
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     print(f"Study {settings.output_dir} | {settings.algorithm} | devices {settings.devices}", flush=True)
@@ -261,6 +314,8 @@ def main():
     if trials:
         completed = [t for t in trials if t.status == "completed"]
         if not completed:
+            if all(t.status in {"over_limit", "skipped"} for t in trials) and any(t.status == "over_limit" for t in trials):
+                parser.exit(1, "No model within max_model_parameters was found. See results.csv for the counts.\n")
             parser.exit(1, "No trial completed with a finite validation result. See results.csv.\n")
         winner = min(completed, key=lambda t: t.best_valid_loss)
         print(f"Best trial {winner.number}: valid_loss={winner.best_valid_loss:.8g} at epoch {winner.best_epoch:g}")

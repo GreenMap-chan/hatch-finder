@@ -8,9 +8,11 @@ from types import UnionType
 from typing import Annotated, Literal, Union, get_args, get_origin
 
 import yaml
+import torch
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
 
 from ..config import Config, ImageAugmentationOverrides, StrictModel, load_config
+from ..hatch_finder import HatchFinder
 from ..train import Train, UNSET
 from .conditions import BRANCH_PATHS, INHERITED_SWITCHES, LEVEL_LISTS, TRANSFORMERS, conditions, effective_value
 
@@ -139,12 +141,20 @@ class TuneSettings(StrictModel):
     algorithm: Literal["coordinate", "random", "evolution", "tpe"]
     devices: list[Annotated[int, Field(strict=True, ge=0)] | Literal["cpu"]] = Field(min_length=1)
     max_trials: int = Field(gt=0, strict=True)
+    max_attempts: int | None = Field(default=None, gt=0, strict=True)
+    max_model_parameters: int | None = Field(default=None, gt=0, strict=True)
     seed: int = 42
     resume: bool = True
     parameters: list[Parameter] = Field(min_length=1)
     coordinate: CoordinateOptions = Field(default_factory=CoordinateOptions)
     evolution: EvolutionOptions = Field(default_factory=EvolutionOptions)
     tpe: TpeOptions = Field(default_factory=TpeOptions)
+
+    @property
+    def attempt_limit(self) -> int:
+        if self.max_attempts is not None:
+            return self.max_attempts
+        return self.max_trials + (self.max_trials + 3) // 4
 
     @model_validator(mode="after")
     def check_study(self):
@@ -266,11 +276,12 @@ class SearchSpace:
                 param.check_field(_field_adapter(base, parts), path)
         self.names = {parts: path for path, parts in self.parts.items()}
         self.guards = {path: tuple(conditions(parts)) for path, parts in self.parts.items()}
-        self.sampling_order = self._sampling_order()
+        self.sampling_order, self.model_first_order, self.model_prefix_length = self._sampling_orders()
         self.has_section_choices = any(parts in BRANCH_PATHS for parts in self.parts.values())
         self.baseline = self.project({})
+        self._parameter_counts: dict[str, int] = {}
 
-    def _sampling_order(self):
+    def _sampling_orders(self):
         # A controller can itself be set by a whole-section categorical choice.
         owner = {self.parts[path]: i for i, param in enumerate(self.parameters) for path in param.paths}
         dependencies = []
@@ -285,7 +296,24 @@ class SearchSpace:
             if ready is None:
                 raise ValueError("linked search paths have circular branch dependencies; use separate parameters")
             order.append(ready)
-        return [self.parameters[i] for i in order]
+        # Once the model choices and their controllers are fixed, an oversized
+        # branch can be skipped for every learning rate and augmentation.
+        model_axes = {i for i in order if any(self.parts[p][0] == "model" for p in self.parameters[i].paths)}
+        for i in reversed(order):
+            if i in model_axes:
+                model_axes.update(dependencies[i])
+        first = sorted(order, key=lambda i: i not in model_axes)
+        return [self.parameters[i] for i in order], [self.parameters[i] for i in first], len(model_axes)
+
+    def model_key(self, point):
+        return value_key({p: v for p, v in self.project(point).items() if self.parts[p][0] == "model"})
+
+    def parameter_count(self, config: Config) -> int:
+        key = config.model.model_dump_json()
+        if key not in self._parameter_counts:
+            with torch.device("meta"):
+                self._parameter_counts[key] = HatchFinder(config).get_model_size()
+        return self._parameter_counts[key]
 
     def _value(self, parts, point):
         for n in range(len(parts), 0, -1):
