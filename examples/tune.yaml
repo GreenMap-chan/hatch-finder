@@ -8,15 +8,16 @@ tune:
   max_model_parameters: 30000000    # Inclusive cap on model parameters. Use null to disable.
   seed: 42                          # Search seed. Training uses the seed in base_config.
   resume: true
-  # Optional fourth level, available only when selected by the depth parameter.
-  extra_levels:
-    - drawing: {channels: 128, residual_blocks: 1}
-      hatch: {channels: 128, residual_blocks: 1, pool_size: 4}
-      matching: {dim: 128, feature_dim: 32, initial_gate: 1.0}
-
   parameters:
     - paths: [model.num_levels]
       range: {min: 2, max: 4, step: 1}
+    # Define the fourth level for trials that select it. A single value fixes a field.
+    - paths: ["model.levels[3].drawing.channels", "model.levels[3].hatch.channels", "model.levels[3].matching.dim"]
+      values: [128]
+    - paths: ["model.levels[3].hatch.pool_size"]
+      values: [4]
+    - paths: ["model.levels[3].matching.initial_gate"]
+      values: [1.0]
     - paths: ["model.levels[3].matching.feature_dim"]
       values: [16, 32]
     - paths: [training.learning_rate]

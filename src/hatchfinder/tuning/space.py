@@ -9,7 +9,7 @@ from typing import Annotated, Literal, Union, get_args, get_origin
 
 import yaml
 import torch
-from pydantic import Field, JsonValue, TypeAdapter, model_validator
+from pydantic import Field, JsonValue, TypeAdapter, ValidationError, model_validator
 
 from ..config import (
     Config, ImageAugmentationOverrides, LegacyModelSettings, ModelLevelSettings,
@@ -34,6 +34,14 @@ def value_key(value) -> str:
             return {k: normalize(v) for k, v in item.items()}
         return item
     return json.dumps(normalize(value), sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+
+def _field_errors(path: str, error: ValidationError) -> str:
+    issues = []
+    for issue in error.errors():
+        suffix = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in issue["loc"])
+        issues.append(f"{path}{suffix}: {issue['msg']}")
+    return "\n".join(issues)
 
 
 class NumericRange(StrictModel):
@@ -85,6 +93,9 @@ class Parameter(StrictModel):
         value = Fraction(str(r.min)) + index * Fraction(str(r.step))
         return int(value) if value.denominator == 1 else float(value)
 
+    def first_value(self):
+        return self.at(0) if self.size is not None else self.range.min
+
     def index(self, value) -> int | None:
         if self.values is not None:
             needle = value_key(value)
@@ -117,8 +128,8 @@ class Parameter(StrictModel):
         for sample in samples:
             try:
                 value = adapter.validate_python(sample)
-            except ValueError as error:
-                raise ValueError(f"{path}: invalid search value {sample!r}: {error}") from error
+            except ValidationError as error:
+                raise ValueError(f"invalid search value {sample!r} for {_field_errors(path, error)}") from error
             if self.values is None and type(value) not in (int, float):
                 raise ValueError(f"{path} requires explicit values rather than a numeric range")
             normalized.append(adapter.dump_python(value, mode="json"))
@@ -152,7 +163,6 @@ class TuneSettings(StrictModel):
     seed: int = 42
     resume: bool = True
     parameters: list[Parameter] = Field(min_length=1)
-    extra_levels: list[ModelLevelSettings] = Field(default_factory=list)
     coordinate: CoordinateOptions = Field(default_factory=CoordinateOptions)
     evolution: EvolutionOptions = Field(default_factory=EvolutionOptions)
     tpe: TpeOptions = Field(default_factory=TpeOptions)
@@ -208,7 +218,7 @@ def _field_adapter(config: Config, parts: tuple, legacy_model=None, max_levels=0
         if i == 1 and parts[0] == "model" and legacy_model is not None:
             node = legacy_model
         if node is None and parts[:2] == STAGES:
-            # Optional blocks and extra levels still have a schema when absent from the baseline.
+            # Optional blocks and new levels have a schema even when absent from the baseline.
             inner = get_args(annotation) if get_origin(annotation) in (Union, UnionType) else (annotation,)
             model = next((t for t in inner if isinstance(t, type) and issubclass(t, StrictModel)), None)
             if model is not None:
@@ -251,6 +261,56 @@ def _read(node, parts):
     return node
 
 
+def _new_level_defaults(index: int, axes: dict, can_be_deepest: bool) -> tuple[dict, dict]:
+    """Build the stage from its own domains. The schema supplies optional defaults."""
+    defaults = {path: axis.first_value() for path, axis in axes.items()}
+    stage = {"drawing": {}, "hatch": {}}
+    if can_be_deepest:
+        stage["matching"] = {}
+        # A depth-only proposal (e.g. a coordinate step) needs a usable
+        # matcher. Explicitly sampled alternatives still override these values.
+        def match_rank(match):
+            if match is None:
+                return 0
+            usable = all(match[field] > 0 or ("matching", field) in axes for field in ("dim", "feature_dim"))
+            return 2 if usable else 1
+
+        if () in axes:
+            defaults[()] = max(axes[()].values, key=lambda stage: match_rank(stage["matching"]))
+        if ("matching",) in axes:
+            defaults[("matching",)] = max(axes[("matching",)].values, key=match_rank)
+        for field in ("dim", "feature_dim"):
+            path = ("matching", field)
+            if defaults.get(path) == 0:
+                axis = axes[path]
+                defaults[path] = max(axis.values) if axis.values is not None else axis.at(axis.size - 1)
+
+    for path, value in sorted(defaults.items(), key=lambda entry: len(entry[0])):
+        if not path:
+            stage = deepcopy(value)
+        elif len(path) == 1:
+            stage[path[0]] = deepcopy(value)
+        elif len(path) == 2:
+            # Optional blocks carry their own defaults. Their children are
+            # applied by project() only when their parent is enabled.
+            section = stage.setdefault(path[0], {})
+            if section is not None:
+                section[path[1]] = deepcopy(value)
+
+    prefix = f"model.levels[{index}]"
+    if can_be_deepest and stage["matching"] is None:
+        raise ValueError(f"{prefix}.matching must be available at the deepest level")
+    try:
+        level = ModelLevelSettings.model_validate(stage)
+    except ValidationError as error:
+        raise ValueError(f"Invalid new level in tune.parameters: {_field_errors(prefix, error)}") from error
+    if can_be_deepest:
+        for field in ("dim", "feature_dim"):
+            if getattr(level.matching, field) == 0:
+                raise ValueError(f"{prefix}.matching.{field} needs a positive value at the deepest level")
+    return level.model_dump(mode="json"), defaults
+
+
 class SearchSpace:
     def __init__(self, settings: TuneSettings):
         base = load_config(settings.base_config)
@@ -285,18 +345,21 @@ class SearchSpace:
         if self.legacy:
             self.base["model"] = self.legacy_base
             legacy_model = LegacyModelSettings.model_validate(self.legacy_base)
-        self.extra_levels = [stage.model_dump(mode="json") for stage in settings.extra_levels]
         self.base_depth = len(base.model.levels)
-        self.max_depth = self.base_depth + len(self.extra_levels)
-        if self.extra_levels and DEPTH not in all_parts:
-            raise ValueError("tune.extra_levels requires a model.num_levels search parameter")
-        if STAGES in all_parts and DEPTH in all_parts:
-            raise ValueError("choose either model.num_levels or complete model.levels alternatives")
-        if STAGES in all_parts:
+        self.max_depth = self.base_depth
+        depth = next((p for p in self.parameters if "model.num_levels" in p.paths), None)
+        if depth is not None:
+            if STAGES in all_parts:
+                raise ValueError("choose either model.num_levels or complete model.levels alternatives")
+            depth.check_field(TypeAdapter(Annotated[int, Field(strict=True, ge=1)]), "model.num_levels")
+            last = max(depth.values) if depth.values is not None else depth.at(depth.size - 1)
+            self.max_depth = max(self.base_depth, last)
+        elif STAGES in all_parts:
             self.max_depth = max([self.max_depth] + [
                 len(v) for p in self.parameters if "model.levels" in p.paths for v in p.values or [] if isinstance(v, list)
             ])
         self.parts = {}
+        new_stage_axes = {}
         sections = {"training", "model", "augmentation", "data", "runtime"}
         fixed = {"training.checkpoint_path", "training.load_model_path", "training.load_new_model_config",
                  "training.seed", "augmentation.seed", "data.dataset", "runtime.device"}
@@ -313,11 +376,19 @@ class SearchSpace:
                     if not re.fullmatch(r"model\.(?:(?:hatch_transformers|transformers)\[\d+\]|levels\[\d+\]\.(?:drawing|hatch)\.transformer)\.dropout", path):
                         raise ValueError(f"set training.load_new_model_config: true to tune {path} from weights")
                 self.parts[path] = parts
-                if parts == DEPTH:
-                    adapter = TypeAdapter(Annotated[int, Field(strict=True, ge=1, le=self.max_depth)])
-                else:
-                    adapter = _field_adapter(base, parts, legacy_model, self.max_depth)
-                param.check_field(adapter, path)
+                if parts != DEPTH:
+                    param.check_field(_field_adapter(base, parts, legacy_model, self.max_depth), path)
+                if depth is not None and parts[:2] == STAGES and parts[2] >= self.base_depth:
+                    new_stage_axes.setdefault(parts[2], {})[parts[3:]] = param
+        self._level_defaults = list(self.base["model"].get("levels", ()))
+        self._new_axis_defaults = {}
+        if depth is not None:
+            for index in range(self.base_depth, self.max_depth):
+                stage, choices = _new_level_defaults(
+                    index, new_stage_axes.get(index, {}), can_be_deepest=depth.encode(index + 1) is not None,
+                )
+                self._level_defaults.append(stage)
+                self._new_axis_defaults.update({(*STAGES, index, *path): value for path, value in choices.items()})
         self.names = {parts: path for path, parts in self.parts.items()}
         self.guards = {path: tuple(conditions(parts, legacy=self.legacy)) for path, parts in self.parts.items()}
         self.sampling_order, self.model_first_order, self.model_prefix_length = self._sampling_orders()
@@ -377,8 +448,8 @@ class SearchSpace:
                        and self._value((*STAGES, i, "matching", "dim"), point)
                        and self._value((*STAGES, i, "matching", "cross_attention"), point) is not None
                        for i in range(self._value(DEPTH, point)))
-        if parts[:2] == STAGES and len(parts) > 2 and parts[2] >= self.base_depth:
-            return _read(self.extra_levels, (parts[2] - self.base_depth, *parts[3:]))
+        if parts[:2] == STAGES and len(parts) > 2:
+            return _read(self._level_defaults, parts[2:])
         if parts[:2] == ("training", "freeze_epochs") and len(parts) == 3:
             return _freeze_duration(self.base["training"]["freeze_epochs"], parts[2])
         return _read(self.base, parts)
@@ -399,9 +470,15 @@ class SearchSpace:
                     value = context[path]
                 else:
                     peer = next((p for p in active if p in point), None)
-                    value = point[peer] if peer else self._value(self.parts[path], context)
+                    parts = self.parts[path]
+                    if peer is not None:
+                        value = point[peer]
+                    elif parts in self._new_axis_defaults:
+                        value = self._new_axis_defaults[parts]
+                    else:
+                        value = self._value(parts, context)
                     if in_domain and parameter.encode(value) is None:
-                        value = parameter.at(0) if parameter.size is not None else parameter.range.min
+                        value = parameter.first_value()
                 context[path] = value
                 result[path] = value
         return result
@@ -457,7 +534,9 @@ class SearchSpace:
         data = deepcopy(self.base)
         if DEPTH in self.names:
             count = active.get(self.names[DEPTH], self.base_depth)
-            data["model"]["levels"] = (data["model"]["levels"] + deepcopy(self.extra_levels))[:count]
+            levels = data["model"]["levels"]
+            del levels[count:]
+            levels.extend(deepcopy(self._level_defaults[self.base_depth:count]))
         # A child freeze rule may explicitly keep its original duration when its parent changes.
         for path in sorted(active, key=lambda p: (len(self.parts[p]), p.count("."))):
             value = active[path]

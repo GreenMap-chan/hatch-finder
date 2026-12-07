@@ -360,9 +360,8 @@ with `values: [[256, 64], [256, 128]]`. Each entry takes one of these domains.
   Evolution mutates near the parent's value in the selected scale.
 
 To search model depth, use the integer search path `model.num_levels` with
-values such as `[2, 3, 4]`. Each trial takes that many levels in order from the
-base config followed by any templates in `tune.extra_levels`. The control trial
-uses the original base depth. Parameters belonging to deeper levels or disabled
+values such as `[2, 3, 4]`.
+Parameters belonging to deeper levels or disabled
 blocks are skipped. Shortening a model drops the blocks on the omitted stages.
 To search an optional block, give its path alternatives
 such as `[null, {num_heads: 4}]` and tune its fields independently.

@@ -1,3 +1,4 @@
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,10 +34,10 @@ class ModelLevelTests(unittest.TestCase):
         self.path = self.root / "base.yaml"
         save_config(self.base, self.path)
 
-    def space(self, *parameters, extra=()):
+    def space(self, *parameters):
         return SearchSpace(TuneSettings(
             base_config=self.path, output_dir=self.root, algorithm="random", devices=["cpu"],
-            max_trials=8, parameters=list(parameters), extra_levels=list(extra),
+            max_trials=8, parameters=list(parameters),
         ))
 
     def test_partial_transfer_overlay_changes_depth_and_can_remove_a_block(self):
@@ -215,7 +216,10 @@ class ModelLevelTests(unittest.TestCase):
             {"paths": [budget], "values": [4, 8]},
             {"paths": [branch], "values": [None, {"num_heads": 2}]},
             {"paths": [width], "values": [8, 16]},
-            {"paths": [depth], "range": {"min": 1, "max": 3, "step": 1}}, extra=[level(8)],
+            {"paths": ["model.levels[2].hatch.channels", "model.levels[2].matching.dim"], "values": [8]},
+            {"paths": ["model.levels[2].hatch.pool_size"], "values": [2]},
+            {"paths": ["model.levels[2].matching.feature_dim"], "values": [4]},
+            {"paths": [depth], "range": {"min": 1, "max": 3, "step": 1}},
         )
         self.assertEqual(space.baseline, {depth: 2})
         point = {depth: 1, branch: {"num_heads": 2}, scales: [.5, 1.0], budget: 8, width: 16}
@@ -225,6 +229,8 @@ class ModelLevelTests(unittest.TestCase):
         full = space.config(point).model
         self.assertEqual(full.levels[2].matching.cross_attention.token_budget, 8)
         self.assertEqual(full.levels[2].drawing.channels, 16)
+        self.assertEqual(full.levels[2].drawing.residual_blocks, 1)
+        self.assertEqual(full.levels[2].matching.feature_dim, 4)
         self.assertEqual(full.cross_attention.hatch_scales, [.5, 1.0])
         self.assertNotIn("num_levels", full.model_dump())
         point[branch] = None
@@ -234,7 +240,55 @@ class ModelLevelTests(unittest.TestCase):
         self.assertEqual(load_config(self.path).model, self.base.model)
         for invalid in ([0, 1], [1, 4], [1, 2.5]):
             with self.assertRaises(ValueError):
-                self.space({"paths": [depth], "values": invalid}, extra=[level(8)])
+                self.space({"paths": [depth], "values": invalid})
+
+    def test_new_level_missing_fields_report_the_complete_parameter_path(self):
+        depth = {"paths": ["model.num_levels"], "values": [2, 3]}
+        required = ["drawing.channels", "hatch.channels", "hatch.pool_size", "matching.dim", "matching.feature_dim"]
+        for field in required:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, re.escape(f"model.levels[2].{field}")):
+                self.space(depth, *({"paths": [f"model.levels[2].{other}"], "values": [8]}
+                                    for other in required if other != field))
+        with self.assertRaisesRegex(ValueError, re.escape("model.levels[2].hatch.pool_size")):
+            self.space(depth, {"paths": ["model.levels[2].hatch"], "values": [{"channels": 8}]})
+
+    def test_depth_only_proposal_uses_valid_whole_level_and_independent_child_choices(self):
+        stage = "model.levels[2]"
+        dim = stage + ".matching.dim"
+        depth = {"paths": ["model.num_levels"], "values": [2, 3]}
+        options = {"paths": [stage], "values": [{**level(8), "matching": None}, level(16)]}
+        width = {"paths": [dim], "values": [0, 4]}
+        space = self.space(width, options, depth)
+        point = space.project({"model.num_levels": 3}, in_domain=True)
+        self.assertEqual(point[stage]["drawing"]["channels"], 16)
+        self.assertEqual(point[stage]["matching"]["dim"], 8)
+        self.assertEqual(point[dim], 4)
+        self.assertEqual(space.config(point).model.levels[2].matching.dim, 4)
+        with self.assertRaisesRegex(ValueError, re.escape(dim)):
+            self.space(depth, options, {"paths": [dim], "values": [0]})
+
+    def test_multiple_new_levels_accept_sections_and_only_require_matching_at_selectable_depths(self):
+        depth = {"paths": ["model.num_levels"], "values": [4, 2]}
+        intermediate, last = "model.levels[2]", "model.levels[3]"
+        axes = [
+            {"paths": [intermediate + ".drawing.channels", last + ".drawing.channels"], "values": [8, 16]},
+            {"paths": [intermediate + ".hatch", last + ".hatch"], "values": [{"channels": 8, "pool_size": 2}]},
+            {"paths": [last + ".matching"], "values": [None, {"dim": 8, "feature_dim": 4}]},
+            {"paths": [last + ".drawing.transformer"], "values": [None, {"num_heads": 2}]},
+            {"paths": [last + ".drawing.transformer.num_blocks"], "values": [2, 3]},
+        ]
+        space = self.space(*axes, depth)
+        self.assertEqual(space.config(space.baseline).model, self.base.model)
+        self.assertEqual(space.baseline, {"model.num_levels": 2})
+        point = {"model.num_levels": 4, last + ".drawing.transformer": {"num_heads": 2}}
+        model = space.config(point).model
+        self.assertEqual(len(model.levels), 4)
+        self.assertIsNone(model.levels[2].matching)
+        self.assertEqual(model.levels[3].matching.dim, 8)
+        self.assertEqual(model.levels[3].drawing.transformer.num_blocks, 2)
+        self.assertNotIn(last + ".drawing.transformer.num_blocks", space.project({"model.num_levels": 4}))
+        with self.assertRaisesRegex(ValueError, re.escape(intermediate + ".matching")):
+            self.space(*axes, {"paths": ["model.num_levels"], "values": [2, 3, 4]})
 
     def test_whole_level_options_can_add_stages_with_independently_tuned_children(self):
         stages, width = "model.levels", "model.levels[2].hatch.pool_size"
