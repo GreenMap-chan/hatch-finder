@@ -11,10 +11,16 @@ import yaml
 import torch
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
 
-from ..config import Config, ImageAugmentationOverrides, StrictModel, load_config
+from ..config import (
+    Config, ImageAugmentationOverrides, LegacyModelSettings, ModelLevelSettings,
+    LEGACY_LEVEL_KEYS, StrictModel, load_config,
+)
 from ..hatch_finder import HatchFinder
 from ..train import Train, UNSET
-from .conditions import BRANCH_PATHS, INHERITED_SWITCHES, LEVEL_LISTS, TRANSFORMERS, conditions, effective_value
+from .conditions import (
+    ATTENTION, DEPTH, HAS_ATTENTION, INHERITED_SWITCHES, LEVEL_LISTS, STAGES,
+    TRANSFORMERS, conditions, effective_value, is_branch,
+)
 
 
 def value_key(value) -> str:
@@ -146,6 +152,7 @@ class TuneSettings(StrictModel):
     seed: int = 42
     resume: bool = True
     parameters: list[Parameter] = Field(min_length=1)
+    extra_levels: list[ModelLevelSettings] = Field(default_factory=list)
     coordinate: CoordinateOptions = Field(default_factory=CoordinateOptions)
     evolution: EvolutionOptions = Field(default_factory=EvolutionOptions)
     tpe: TpeOptions = Field(default_factory=TpeOptions)
@@ -193,11 +200,19 @@ def _freeze_duration(rules, name):
     return 0.0
 
 
-def _field_adapter(config: Config, parts: tuple):
+def _field_adapter(config: Config, parts: tuple, legacy_model=None, max_levels=0):
     node, annotation = config, Config
     for i, part in enumerate(parts):
         if node is None and parts[:i] in (("augmentation", "drawing"), ("augmentation", "hatch")):
             node = ImageAugmentationOverrides()
+        if i == 1 and parts[0] == "model" and legacy_model is not None:
+            node = legacy_model
+        if node is None and parts[:2] == STAGES:
+            # Optional blocks and extra levels still have a schema when absent from the baseline.
+            inner = get_args(annotation) if get_origin(annotation) in (Union, UnionType) else (annotation,)
+            model = next((t for t in inner if isinstance(t, type) and issubclass(t, StrictModel)), None)
+            if model is not None:
+                node = model.model_construct()
         try:
             if isinstance(node, StrictModel):
                 annotation = type(node).model_fields[part].rebuild_annotation()
@@ -212,7 +227,7 @@ def _field_adapter(config: Config, parts: tuple):
                 node = _freeze_duration(node, part)  # training.freeze_epochs is the config's dynamic map.
             elif isinstance(node, (tuple, list)) and isinstance(part, int):
                 annotation = get_args(annotation)[0]
-                if part >= len(node) and parts[:i] in LEVEL_LISTS:
+                if part >= len(node) and (parts[:i] in LEVEL_LISTS or parts[:i] == STAGES and part < max_levels):
                     # The baseline can disable this list. Its item schema still
                     # validates child domains before any trial enables the branch.
                     node = annotation.model_construct()
@@ -256,6 +271,31 @@ class SearchSpace:
         # An unset backend switch preserves both the snapshot and signature of older studies.
         self.base["runtime"] = base.runtime.model_dump(mode="json", exclude_none=True)
         self.parameters = settings.parameters
+        all_parts = {_parts(p) for parameter in self.parameters for p in parameter.paths}
+        self.legacy = any(p[:3] == ATTENTION + ("levels",) or
+                          (len(p) > 1 and p[0] == "model" and p[1] in LEGACY_LEVEL_KEYS) for p in all_parts)
+        # A complete cross_attention section was also a supported legacy search axis.
+        self.legacy |= any("model.cross_attention" in p.paths and any(
+            isinstance(v, dict) and "levels" in v for v in p.values or []
+        ) for p in self.parameters)
+        if self.legacy and any(p[:2] in (STAGES, DEPTH) for p in all_parts):
+            raise ValueError("use one model level layout within a search space")
+        self.legacy_base = base.model.as_legacy_dict()
+        legacy_model = None
+        if self.legacy:
+            self.base["model"] = self.legacy_base
+            legacy_model = LegacyModelSettings.model_validate(self.legacy_base)
+        self.extra_levels = [stage.model_dump(mode="json") for stage in settings.extra_levels]
+        self.base_depth = len(base.model.levels)
+        self.max_depth = self.base_depth + len(self.extra_levels)
+        if self.extra_levels and DEPTH not in all_parts:
+            raise ValueError("tune.extra_levels requires a model.num_levels search parameter")
+        if STAGES in all_parts and DEPTH in all_parts:
+            raise ValueError("choose either model.num_levels or complete model.levels alternatives")
+        if STAGES in all_parts:
+            self.max_depth = max([self.max_depth] + [
+                len(v) for p in self.parameters if "model.levels" in p.paths for v in p.values or [] if isinstance(v, list)
+            ])
         self.parts = {}
         sections = {"training", "model", "augmentation", "data", "runtime"}
         fixed = {"training.checkpoint_path", "training.load_model_path", "training.load_new_model_config",
@@ -267,17 +307,21 @@ class SearchSpace:
                     raise ValueError(f"{path} cannot vary within a study")
                 for other in self.parts.values():
                     parent, child = sorted((parts, other), key=len)
-                    if child[:len(parent)] == parent and (child == parent or parent not in BRANCH_PATHS):
+                    if child[:len(parent)] == parent and (child == parent or not is_branch(parent)):
                         raise ValueError(f"duplicate or overlapping search path: {path}")
                 if parts[0] == "model" and source and not base.training.load_new_model_config:
-                    if not re.fullmatch(r"model\.(hatch_transformers|transformers)\[\d+\]\.dropout", path):
+                    if not re.fullmatch(r"model\.(?:(?:hatch_transformers|transformers)\[\d+\]|levels\[\d+\]\.(?:drawing|hatch)\.transformer)\.dropout", path):
                         raise ValueError(f"set training.load_new_model_config: true to tune {path} from weights")
                 self.parts[path] = parts
-                param.check_field(_field_adapter(base, parts), path)
+                if parts == DEPTH:
+                    adapter = TypeAdapter(Annotated[int, Field(strict=True, ge=1, le=self.max_depth)])
+                else:
+                    adapter = _field_adapter(base, parts, legacy_model, self.max_depth)
+                param.check_field(adapter, path)
         self.names = {parts: path for path, parts in self.parts.items()}
-        self.guards = {path: tuple(conditions(parts)) for path, parts in self.parts.items()}
+        self.guards = {path: tuple(conditions(parts, legacy=self.legacy)) for path, parts in self.parts.items()}
         self.sampling_order, self.model_first_order, self.model_prefix_length = self._sampling_orders()
-        self.has_section_choices = any(parts in BRANCH_PATHS for parts in self.parts.values())
+        self.has_section_choices = any(is_branch(parts) for parts in self.parts.values())
         self.baseline = self.project({})
         self._parameter_counts: dict[str, int] = {}
 
@@ -287,6 +331,12 @@ class SearchSpace:
         dependencies = []
         for i, param in enumerate(self.parameters):
             controls = [control for path in param.paths for control, _ in self.guards[path]]
+            if HAS_ATTENTION in controls:
+                controls.extend((*STAGES, i, "matching", field) for i in range(self.max_depth)
+                                for field in ("cross_attention", "dim"))
+                controls.append(DEPTH)
+            if DEPTH in controls:
+                controls.append(STAGES)
             controls.extend(self.parts[path][:-1] for path in param.paths)
             needs = {owner[ancestor] for control in controls for ancestor in owner if control[:len(ancestor)] == ancestor}
             dependencies.append(needs - {i})
@@ -306,7 +356,7 @@ class SearchSpace:
         return [self.parameters[i] for i in order], [self.parameters[i] for i in first], len(model_axes)
 
     def model_key(self, point):
-        return value_key({p: v for p, v in self.project(point).items() if self.parts[p][0] == "model"})
+        return self.key(point, model_only=True)
 
     def parameter_count(self, config: Config) -> int:
         key = config.model.model_dump_json()
@@ -320,6 +370,15 @@ class SearchSpace:
             name = self.names.get(parts[:n])
             if name in point:
                 return _read(point[name], parts[n:])
+        if parts == DEPTH:
+            return len(self._value(STAGES, point))
+        if parts == HAS_ATTENTION:
+            return any(self._value((*STAGES, i, "matching"), point) is not None
+                       and self._value((*STAGES, i, "matching", "dim"), point)
+                       and self._value((*STAGES, i, "matching", "cross_attention"), point) is not None
+                       for i in range(self._value(DEPTH, point)))
+        if parts[:2] == STAGES and len(parts) > 2 and parts[2] >= self.base_depth:
+            return _read(self.extra_levels, (parts[2] - self.base_depth, *parts[3:]))
         if parts[:2] == ("training", "freeze_epochs") and len(parts) == 3:
             return _freeze_duration(self.base["training"]["freeze_epochs"], parts[2])
         return _read(self.base, parts)
@@ -361,35 +420,50 @@ class SearchSpace:
             return None
         return parameter.encode(value)
 
-    def key(self, point):
+    def key(self, point, *, model_only=False):
         active = self.project(point)
-        signature = {path: effective_value(self.parts[path], value) for path, value in active.items()}
-        if not self.has_section_choices:
+        signature = {path: effective_value(self.parts[path], value) for path, value in active.items()
+                     if not model_only or self.parts[path][0] == "model"}
+        sections = [path for path in signature if is_branch(self.parts[path])]
+        if not sections:
             return value_key(signature)
         # Two section alternatives may differ only inside a disabled branch or in
         # a field overwritten by a separate axis. Compare their effective settings.
         data = self._config_data(active)
 
+        def controller(path):
+            if path in (DEPTH, HAS_ATTENTION):
+                return self._value(path, active)
+            return _read(data, path)
+
         def effective(parts, value):
             if isinstance(value, dict):
                 return {k: effective((*parts, k), v) for k, v in value.items()
-                        if all(test(_read(data, control)) for control, test in conditions((*parts, k)))}
+                        if all(test(controller(control)) for control, test in conditions((*parts, k), legacy=self.legacy))}
             if isinstance(value, list):
                 return [effective((*parts, i), v) for i, v in enumerate(value)]
             return effective_value(parts, value)
 
+        # A legacy dim=0 axis and a null block can produce the same trial.
         for path in active:
             parts = self.parts[path]
-            if parts in BRANCH_PATHS:
+            if len(parts) > 4 and parts[:2] == STAGES and parts[3] == "matching" and _read(data, parts[:4]) is None:
+                signature.pop(path, None)
+            elif path in sections:
                 signature[path] = effective(parts, _read(data, parts))
         return value_key(signature)
 
     def _config_data(self, active):
         data = deepcopy(self.base)
+        if DEPTH in self.names:
+            count = active.get(self.names[DEPTH], self.base_depth)
+            data["model"]["levels"] = (data["model"]["levels"] + deepcopy(self.extra_levels))[:count]
         # A child freeze rule may explicitly keep its original duration when its parent changes.
         for path in sorted(active, key=lambda p: (len(self.parts[p]), p.count("."))):
             value = active[path]
             parts = self.parts[path]
+            if parts == DEPTH:
+                continue
             if parts[:2] == ("training", "freeze_epochs") and len(parts) == 3:
                 rules = data["training"]["freeze_epochs"]
                 if value != _freeze_duration(rules, parts[2]):
@@ -404,12 +478,24 @@ class SearchSpace:
                 node = node[part]
             node[parts[-1]] = deepcopy(value)
         attention = data["model"]["cross_attention"]
-        if not attention.get("levels"):
+        if self.legacy:
+            has_attention = bool(attention.get("levels"))
+            blocks = [block for levels in TRANSFORMERS for block in _read(data, levels)]
+        else:
+            levels = data["model"]["levels"]
+            for stage in levels:
+                match = stage.get("matching")
+                if match is not None and not match["dim"]:
+                    stage["matching"] = None
+            has_attention = any(s.get("matching") is not None and s["matching"].get("cross_attention") is not None
+                                for s in levels)
+            blocks = [s[branch]["transformer"] for s in levels for branch in ("drawing", "hatch")
+                      if s[branch].get("transformer") is not None]
+        if not has_attention:
             attention["hatch_scales"] = [1.0]
-        for levels in TRANSFORMERS:
-            for block in _read(data, levels):
-                if block.get("window_size") is None:
-                    block["global_downsample"] = None
+        for block in blocks:
+            if block.get("window_size") is None:
+                block["global_downsample"] = None
         training = data["training"]
         if not data["model"]["pixel_correlation"].get("enabled") and (
             training["eta_min"] > training["learning_rate"] * training["pixel_correlation_lr_multiplier"]

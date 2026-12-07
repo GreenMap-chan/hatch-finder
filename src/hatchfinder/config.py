@@ -162,8 +162,7 @@ class AugmentationSettings(StrictModel):
                     raise ValueError(f"augmentation.{branch}: {error}") from error
         return self
 
-class TransformerSettings(StrictModel):
-    level: int = Field(ge=0)
+class TransformerBlockSettings(StrictModel):
     num_heads: int = Field(default=8, gt=0)
     num_blocks: int = Field(default=1, ge=1)
     downsample: int = Field(default=1, ge=1)
@@ -175,16 +174,20 @@ class TransformerSettings(StrictModel):
     initial_gate: float = Field(default=0.01, allow_inf_nan=False)
 
     @model_validator(mode="after")
-    def validate_windows(self) -> "TransformerSettings":
+    def validate_windows(self) -> "TransformerBlockSettings":
         if self.global_downsample is not None and self.window_size is None:
             raise ValueError("global_downsample requires window_size")
         if self.window_size is not None and self.num_blocks < 2:
             raise ValueError("window_size requires at least one local and one global block")
         return self
 
-class CrossAttentionSettings(StrictModel):
-    """Attention parameters for one matching level."""
+class TransformerSettings(TransformerBlockSettings):
+    """Indexed entry in the original transformer list."""
     level: int = Field(ge=0)
+
+
+class CrossAttentionBlockSettings(StrictModel):
+    """Attention parameters for one matching level."""
     num_heads: int = Field(default=8, gt=0)
     downsample: int = Field(default=1, ge=1)
     token_budget: int = Field(default=36, ge=1)
@@ -192,17 +195,28 @@ class CrossAttentionSettings(StrictModel):
     initial_gate: float = Field(default=0.01, allow_inf_nan=False)
 
 
-class CrossAttentionConfig(StrictModel):
+class CrossAttentionSettings(CrossAttentionBlockSettings):
+    level: int = Field(ge=0)
+
+
+class CrossAttentionScales(StrictModel):
     """Legend scales shared by the enabled matching levels."""
     hatch_scales: list[Annotated[float, Field(gt=0, allow_inf_nan=False)]] = Field(
         default_factory=lambda: [1.0], min_length=1
     )
+    @model_validator(mode="after")
+    def validate_scales(self):
+        if len(set(self.hatch_scales)) != len(self.hatch_scales):
+            raise ValueError("cross_attention.hatch_scales must be distinct")
+        return self
+
+
+class CrossAttentionConfig(CrossAttentionScales):
+    """Global options and indexed entries used by the original config format."""
     levels: list[CrossAttentionSettings] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def validate_scales(self) -> "CrossAttentionConfig":
-        if len(set(self.hatch_scales)) != len(self.hatch_scales):
-            raise ValueError("cross_attention.hatch_scales must be distinct")
+    def validate_enabled(self):
         if self.hatch_scales != [1.0] and not self.levels:
             raise ValueError("cross_attention.hatch_scales other than [1.0] require cross_attention.levels")
         return self
@@ -235,8 +249,17 @@ class PixelCorrelationSettings(StrictModel):
     downsample: int = Field(default=4, gt=0)
 
 
-class ModelSettings(StrictModel):
+class _SharedModelSettings(StrictModel):
     pixel_correlation: PixelCorrelationSettings = Field(default_factory=PixelCorrelationSettings)
+    matcher_channels: list[Annotated[int, Field(gt=0)]] = Field(default_factory=lambda: [256, 64])
+    group_norm_groups_drawings: int = Field(default=8, gt=0)
+    group_norm_groups_hatchings: int = Field(default=8, gt=0)
+    kernel_size: int = Field(default=3, gt=0)
+    downsample_stride: int = Field(default=2, gt=0)
+
+
+class LegacyModelSettings(_SharedModelSettings):
+    """Reader for parallel arrays in previously saved YAML, studies and checkpoints."""
     drawing_channels: list[int] = Field(default_factory=lambda: [32, 64, 128])
     hatch_channels: list[int] = Field(default_factory=lambda: [32, 64, 128])
     hatch_pool_sizes: list[int] = Field(default_factory=lambda: [2, 4, 6])
@@ -246,40 +269,12 @@ class ModelSettings(StrictModel):
     match_gate_initial_values: list[float] = Field(
         default_factory=lambda: [0.01, 0.01, 1.0]
     )
-    matcher_channels: list[int] = Field(default_factory=lambda: [256, 64])
     drawing_residual_blocks: list[int] = Field(default_factory=lambda: [1, 1, 1])
     hatch_residual_blocks: list[int] = Field(default_factory=lambda: [1, 1, 1])
-    group_norm_groups_drawings: int = Field(default=8, gt=0)
-    group_norm_groups_hatchings: int = Field(default=8, gt=0)
-    kernel_size: int = Field(default=3, gt=0)
-    downsample_stride: int = Field(default=2, gt=0)
 
     transformers: list[TransformerSettings] = Field(default_factory=list)
     hatch_transformers: list[TransformerSettings] = Field(default_factory=list)
     cross_attention: CrossAttentionConfig = Field(default_factory=CrossAttentionConfig)
-
-    def __setattr__(self, name: str, value: object) -> None:
-        if name == "cross_attention" and not isinstance(value, CrossAttentionConfig):
-            # Existing Python callers can assign a list of levels after loading a config.
-            if isinstance(value, (list, tuple)):
-                value = {"levels": value, "hatch_scales": self.cross_attention.hatch_scales}
-            value = CrossAttentionConfig.model_validate(value)
-        super().__setattr__(name, value)
-
-    def with_overrides(self, overrides: dict) -> "ModelSettings":
-        overrides = _normalize_cross_attention(overrides)
-        attention = overrides.get("cross_attention")
-        if isinstance(attention, dict):
-            # Scales and levels can still be overridden independently through HatchFinder kwargs.
-            overrides = {
-                **overrides, "cross_attention": {**self.cross_attention.model_dump(), **attention},
-            }
-        return type(self).model_validate({**self.model_dump(), **overrides})
-
-    def drawing_match_dim(self, level: int) -> int:
-        if level in self.lightweight_matching_levels and all(a.level != level for a in self.cross_attention.levels):
-            return self.match_feature_dims[level]
-        return self.match_dims[level]
 
     @model_validator(mode="before")
     @classmethod
@@ -297,80 +292,282 @@ class ModelSettings(StrictModel):
                 }
         return data
 
+    def to_levels(self) -> dict:
+        depth = len(self.match_dims)
+        stages = [{"drawing": {}, "hatch": {}, "matching": {}} for _ in range(depth)]
+        for field, (branch, name) in LEVEL_FIELDS.items():
+            values = getattr(self, field)
+            if len(values) != depth:
+                raise ValueError(f"{field} must contain {depth} levels")
+            for stage, value in zip(stages, values):
+                stage[branch][name] = value
+        for index in self.lightweight_matching_levels:
+            if not 0 <= index < depth or stages[index]["matching"].get("lightweight"):
+                raise ValueError("invalid or duplicate lightweight_matching_levels")
+            stages[index]["matching"]["lightweight"] = True
+        for branch, name, entries, description in (
+            ("drawing", "transformer", self.transformers, "transformer"),
+            ("hatch", "transformer", self.hatch_transformers, "hatch transformer"),
+            ("matching", "cross_attention", self.cross_attention.levels, "cross_attention"),
+        ):
+            for block in entries:
+                if block.level >= depth:
+                    raise ValueError(f"{description} level must be smaller than {depth}")
+                target = stages[block.level][branch]
+                if name in target:
+                    raise ValueError(f"duplicate {description} level: {block.level}")
+                target[name] = block.model_dump(exclude={"level"}, exclude_unset=True)
+        shared = self.model_dump(include=set(_SharedModelSettings.model_fields), exclude_unset=True)
+        return {**shared, "levels": stages, "cross_attention": {"hatch_scales": self.cross_attention.hatch_scales}}
+
+
+LEVEL_FIELDS = {
+    "drawing_channels": ("drawing", "channels"),
+    "hatch_channels": ("hatch", "channels"),
+    "hatch_pool_sizes": ("hatch", "pool_size"),
+    "drawing_residual_blocks": ("drawing", "residual_blocks"),
+    "hatch_residual_blocks": ("hatch", "residual_blocks"),
+    "match_dims": ("matching", "dim"),
+    "match_feature_dims": ("matching", "feature_dim"),
+    "match_gate_initial_values": ("matching", "initial_gate"),
+}
+LEGACY_LEVEL_KEYS = set(LEVEL_FIELDS) | {"lightweight_matching_levels", "transformers", "hatch_transformers"}
+
+
+def uses_legacy_levels(data: dict) -> bool:
+    attention = data.get("cross_attention")
+    return bool(LEGACY_LEVEL_KEYS.intersection(data) or "hatch_scales" in data
+                or isinstance(attention, (list, tuple, CrossAttentionConfig))
+                or isinstance(attention, dict) and "levels" in attention)
+
+
+class EncoderLevelSettings(StrictModel):
+    model_config = ConfigDict(validate_assignment=True)
+    channels: int = Field(gt=0)
+    residual_blocks: int = Field(default=1, ge=0)
+    transformer: TransformerBlockSettings | None = None
+
+
+class HatchLevelSettings(EncoderLevelSettings):
+    pool_size: int = Field(gt=0)
+
+
+class MatchingLevelSettings(StrictModel):
+    model_config = ConfigDict(validate_assignment=True)
+    dim: int = Field(ge=0)
+    feature_dim: int = Field(ge=0)
+    initial_gate: float = Field(default=0.01, allow_inf_nan=False)
+    lightweight: bool = False
+    cross_attention: CrossAttentionBlockSettings | None = None
+
+
+_LEGACY_DISABLED_MATCHING = MatchingLevelSettings(dim=0, feature_dim=0)
+
+
+class ModelLevelSettings(StrictModel):
+    model_config = ConfigDict(validate_assignment=True)
+    drawing: EncoderLevelSettings
+    hatch: HatchLevelSettings
+    matching: MatchingLevelSettings | None = None
+
+    @property
+    def enabled_matching(self) -> MatchingLevelSettings | None:
+        # Older configs can retain widths and gate settings on a zero-width matcher.
+        return self.matching if self.matching is not None and self.matching.dim > 0 else None
+
+
+def _indexed_blocks(levels, branch, name):
+    """Provide the original indexed Python view onto the same mutable block settings."""
+    entries = []
+    for index, stage in enumerate(levels):
+        block = getattr(getattr(stage, branch), name, None)
+        if block is not None:
+            # Location is derived from the list and is not a serialized block field.
+            object.__setattr__(block, "level", index)
+            entries.append(block)
+    return entries
+
+
+class SharedCrossAttention(CrossAttentionScales):
+    @property
+    def levels(self):
+        return _indexed_blocks(getattr(self, "_stages", ()), "matching", "cross_attention")
+
+
+def _default_levels():
+    return [ModelLevelSettings(
+        drawing={"channels": channels}, hatch={"channels": channels, "pool_size": pool},
+        matching={"dim": dim, "feature_dim": dim // 8, "initial_gate": gate},
+    ) for channels, pool, dim, gate in ((32, 2, 64, .01), (64, 4, 128, .01), (128, 6, 256, 1.0))]
+
+
+class ModelSettings(_SharedModelSettings):
+    levels: list[ModelLevelSettings] = Field(default_factory=_default_levels, min_length=1)
+    cross_attention: SharedCrossAttention = Field(default_factory=SharedCrossAttention)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def read_layout(cls, data, handler):
+        if isinstance(data, dict) and uses_legacy_levels(data):
+            if "levels" in data:
+                raise ValueError("specify either model.levels or the legacy per-level settings")
+            old = LegacyModelSettings.model_validate(data)
+            result = handler(old.to_levels())
+            # A caller can enable architecture transfer later via Train kwargs.
+            # Remember which columns were supplied so defaults never overwrite trained levels.
+            fields = old.model_fields_set & LEGACY_LEVEL_KEYS
+            attention = old.cross_attention.model_fields_set if "cross_attention" in old.model_fields_set else set()
+            object.__setattr__(result, "_legacy_selection", (fields, attention))
+            order = {}
+            for branch, blocks in (("drawing", old.transformers), ("hatch", old.hatch_transformers),
+                                   ("matching", old.cross_attention.levels)):
+                indices = [block.level for block in blocks]
+                if indices != sorted(indices):
+                    order[branch] = indices
+            if order:
+                # Legacy tuning axes address positions in these lists, including unsorted lists.
+                object.__setattr__(result, "_legacy_block_order", order)
+            return result
+        return handler(data)
+
     @model_validator(mode="after")
-    def validate_architecture(self) -> "ModelSettings":
-        levels = len(self.match_dims)
-        if levels == 0:
-            raise ValueError("model must contain at least one matching level")
-        fields = {
-            "drawing_channels": self.drawing_channels,
-            "hatch_channels": self.hatch_channels,
-            "hatch_pool_sizes": self.hatch_pool_sizes,
-            "match_feature_dims": self.match_feature_dims,
-            "match_gate_initial_values": self.match_gate_initial_values,
-            "drawing_residual_blocks": self.drawing_residual_blocks,
-            "hatch_residual_blocks": self.hatch_residual_blocks,
-        }
-        for name, values in fields.items():
-            if len(values) != levels:
-                raise ValueError(f"{name} must contain {levels} levels")
-        if any(value <= 0 for value in self.drawing_channels + self.hatch_channels):
-            raise ValueError("encoder channel counts must be positive")
-        if any(value <= 0 for value in self.hatch_pool_sizes):
-            raise ValueError("hatch_pool_sizes values must be positive")
-        if any(value < 0 for value in self.match_dims + self.match_feature_dims):
-            raise ValueError("matching dimensions must be non-negative")
-        if any(value <= 0 for value in self.matcher_channels):
-            raise ValueError("matcher_channels values must be positive")
-        if any(value < 0 for value in self.drawing_residual_blocks + self.hatch_residual_blocks):
-            raise ValueError("residual block counts must be non-negative")
+    def validate_architecture(self):
         if self.kernel_size % 2 == 0:
             raise ValueError("kernel_size must be odd")
-        if any(m > 0 and f == 0 for m, f in zip(self.match_dims, self.match_feature_dims)):
-            raise ValueError("enabled matching levels must have positive match_feature_dims")
-        if self.match_dims[-1] == 0:
+        for index, stage in enumerate(self.levels):
+            for name, encoder, groups in (
+                ("drawing", stage.drawing, self.group_norm_groups_drawings),
+                ("hatch", stage.hatch, self.group_norm_groups_hatchings),
+            ):
+                if encoder.channels % groups:
+                    raise ValueError(f"level {index}: {name} channels must be divisible by their GroupNorm groups")
+                block = encoder.transformer
+                if block is not None:
+                    if encoder.channels % block.num_heads or encoder.channels % 4:
+                        raise ValueError(f"level {index}: {name} transformer channels must be divisible by 4 and num_heads")
+                    if encoder.channels * block.mlp_ratio < 1:
+                        raise ValueError(f"level {index}: transformer feedforward dimension must be at least 1")
+            match = stage.matching
+            if match is None:
+                continue
+            if match.dim and not match.feature_dim:
+                raise ValueError(f"level {index}: enabled matching levels must have positive feature_dim")
+            if not match.dim and (match.lightweight or match.cross_attention is not None):
+                raise ValueError(f"level {index}: lightweight and cross_attention require an enabled matching level")
+            if match.cross_attention is not None and match.dim % match.cross_attention.num_heads:
+                raise ValueError(f"level {index}: cross_attention match_dim must be divisible by num_heads")
+        if self.levels[-1].enabled_matching is None:
             raise ValueError("the deepest matching level must be enabled")
-        if len(set(self.lightweight_matching_levels)) != len(self.lightweight_matching_levels):
-            raise ValueError("duplicate lightweight_matching_levels")
-        for level in self.lightweight_matching_levels:
-            if not 0 <= level < levels or not self.match_dims[level]:
-                raise ValueError("lightweight_matching_levels requires enabled matching levels")
-        if any(c % self.group_norm_groups_drawings for c in self.drawing_channels):
-            raise ValueError("drawing channels must be divisible by their GroupNorm groups")
-        if any(c % self.group_norm_groups_hatchings for c in self.hatch_channels):
-            raise ValueError("hatch channels must be divisible by their GroupNorm groups")
-        for name, transformers, encoder_channels in (
-            ("transformer", self.transformers, self.drawing_channels),
-            ("hatch transformer", self.hatch_transformers, self.hatch_channels),
+        if self.cross_attention.hatch_scales != [1.0] and not any(
+            s.matching is not None and s.matching.cross_attention is not None for s in self.levels
         ):
-            transformer_levels = set()
-            for transformer in transformers:
-                level = transformer.level
-                if level >= levels:
-                    raise ValueError(f"{name} level must be smaller than {levels}")
-                if level in transformer_levels:
-                    raise ValueError(f"duplicate {name} level: {level}")
-                transformer_levels.add(level)
-                channels = encoder_channels[level]
-                if channels % transformer.num_heads:
-                    raise ValueError(f"{name} channels must be divisible by num_heads")
-                if channels % 4:
-                    raise ValueError(f"{name} channels must be divisible by 4")
-                if channels * transformer.mlp_ratio < 1:
-                    raise ValueError(f"{name} feedforward dimension must be at least 1")
-        cross_attention_levels = set()
-        for attention in self.cross_attention.levels:
-            level = attention.level
-            if level >= levels:
-                raise ValueError("cross_attention level must be smaller than the number of levels")
-            if level in cross_attention_levels:
-                raise ValueError(f"duplicate cross_attention level: {level}")
-            cross_attention_levels.add(level)
-            if self.match_dims[level] == 0:
-                raise ValueError("cross_attention requires an enabled matching level")
-            if self.match_dims[level] % attention.num_heads:
-                raise ValueError("cross_attention match_dim must be divisible by num_heads")
+            raise ValueError("cross_attention.hatch_scales other than [1.0] require a level with cross_attention")
+        object.__setattr__(self.cross_attention, "_stages", self.levels)
         return self
+
+    def __getattr__(self, name):
+        if name in LEVEL_FIELDS:
+            branch, field = LEVEL_FIELDS[name]
+            return [getattr(getattr(stage, branch) or _LEGACY_DISABLED_MATCHING, field) for stage in self.levels]
+        if name == "lightweight_matching_levels":
+            return [i for i, stage in enumerate(self.levels) if stage.matching is not None and stage.matching.lightweight]
+        if name in ("transformers", "hatch_transformers"):
+            return _indexed_blocks(self.levels, "drawing" if name == "transformers" else "hatch", "transformer")
+        return super().__getattr__(name)
+
+    def __setattr__(self, name, value):
+        if name in LEGACY_LEVEL_KEYS or (name == "cross_attention" and isinstance(value, (list, tuple, CrossAttentionConfig))):
+            # A legacy assignment replaces that column. Validate before changing any level.
+            old = self.as_legacy_dict()
+            if name == "cross_attention" and isinstance(value, (list, tuple)):
+                value = {**old[name], "levels": value}
+            old[name] = value
+            updated = type(self).model_validate(old)
+            object.__setattr__(self, "_legacy_block_order", getattr(updated, "_legacy_block_order", {}))
+            if name in ("transformers", "hatch_transformers", "cross_attention"):
+                branch = {"transformers": "drawing", "hatch_transformers": "hatch", "cross_attention": "matching"}[name]
+                field = "cross_attention" if branch == "matching" else "transformer"
+            else:
+                branch, field = LEVEL_FIELDS.get(name, ("matching", "lightweight"))
+            for stage, replacement in zip(self.levels, updated.levels):
+                current = getattr(stage, branch)
+                new = getattr(replacement, branch)
+                if current is not None:
+                    setattr(current, field, getattr(new, field))
+                elif new != _LEGACY_DISABLED_MATCHING:
+                    stage.matching = new
+            if name == "cross_attention":
+                self.cross_attention.hatch_scales = updated.cross_attention.hatch_scales
+            selection = getattr(self, "_legacy_selection", None)
+            if selection is not None or "levels" not in self.model_fields_set:
+                fields, attention = selection or (set(), set())
+                if name == "cross_attention":
+                    attention.update(("hatch_scales", "levels"))
+                else:
+                    fields.add(name)
+                object.__setattr__(self, "_legacy_selection", (fields, attention))
+            self.__pydantic_fields_set__.add("levels")
+            return
+        if name == "cross_attention" and isinstance(value, dict):
+            if "levels" in value:
+                self.cross_attention = CrossAttentionConfig.model_validate(value)
+                return
+            value = SharedCrossAttention.model_validate(value)
+        if name == "levels":
+            value = self.with_overrides({"levels": value}).levels
+            self.__dict__.pop("_legacy_selection", None)
+            self.__dict__.pop("_legacy_block_order", None)
+        super().__setattr__(name, value)
+        if name in {"levels", "cross_attention"}:
+            object.__setattr__(self.cross_attention, "_stages", self.levels)
+
+    def as_legacy_dict(self) -> dict:
+        data = self.model_dump(exclude={"levels", "cross_attention"})
+        for field in LEVEL_FIELDS:
+            data[field] = getattr(self, field)
+        data["lightweight_matching_levels"] = self.lightweight_matching_levels
+
+        def indexed(branch, name):
+            blocks = {i: block for i, stage in enumerate(self.levels)
+                      if (block := getattr(getattr(stage, branch), name, None)) is not None}
+            old_order = getattr(self, "_legacy_block_order", {}).get(branch, ())
+            indices = dict.fromkeys((*old_order, *blocks))
+            return [{**blocks[i].model_dump(), "level": i} for i in indices if i in blocks]
+
+        data["transformers"] = indexed("drawing", "transformer")
+        data["hatch_transformers"] = indexed("hatch", "transformer")
+        data["cross_attention"] = {**self.cross_attention.model_dump(), "levels": indexed("matching", "cross_attention")}
+        return data
+
+    def transfer_overrides(self) -> dict:
+        selection = getattr(self, "_legacy_selection", None)
+        if selection is None:
+            return self.model_dump(exclude_unset=True)
+        fields, attention = selection
+        old = self.as_legacy_dict()
+        overrides = self.model_dump(include=set(_SharedModelSettings.model_fields), exclude_unset=True)
+        overrides.update({field: old[field] for field in fields})
+        if attention:
+            overrides["cross_attention"] = {key: old["cross_attention"][key] for key in attention}
+        return overrides
+
+    def with_overrides(self, overrides: dict) -> "ModelSettings":
+        return type(self).model_validate(merge_model_settings(self, overrides))
+
+    def drawing_match_dim(self, index: int) -> int:
+        matching = self.levels[index].enabled_matching
+        if matching is None:
+            return 0
+        return matching.feature_dim if matching.lightweight and matching.cross_attention is None else matching.dim
+
+    def architecture_dict(self, *, exclude=None) -> dict:
+        """Effective configuration for comparing weights, including legacy disabled stages."""
+        data = self.model_dump(exclude=exclude)
+        for stage, settings in zip(self.levels, data["levels"]):
+            if stage.enabled_matching is None:
+                settings["matching"] = None
+        return data
+
 
 class TrainingSettings(StrictModel):
     load_new_model_config: bool = False
@@ -510,19 +707,28 @@ class Config(StrictModel):
             raise ValueError("Specify only one of load_model_path and checkpoint_path")
         model = data.get("model", {})
         if isinstance(model, ModelSettings):
-            model = model.model_dump(exclude_unset=True)
+            model = model.transfer_overrides()
         if not isinstance(model, dict):
             return data  # Let the normal field validator describe malformed model data.
         # Saved configurations are complete and must remain usable without the source file.
         if info.context and info.context.get("saved_checkpoint"):
             return data
-        model = _normalize_cross_attention(model)
-        attention = model.get("cross_attention")
-        attention_complete = isinstance(attention, CrossAttentionConfig) or (
-            isinstance(attention, dict) and CrossAttentionConfig.model_fields.keys() <= attention.keys()
-        )
-        if ModelSettings.model_fields.keys() <= model.keys() and attention_complete:
-            return data
+        # A partial level in an override may inherit individual nested fields.
+        if ModelSettings.model_fields.keys() <= model.keys() and isinstance(model["levels"], list):
+            try:
+                complete = ModelSettings.model_validate(model).model_dump()
+            except ValueError:
+                complete = None
+            if complete == model:
+                return data
+        if uses_legacy_levels(model):
+            model = _normalize_cross_attention(model)
+            attention = model.get("cross_attention")
+            if LegacyModelSettings.model_fields.keys() <= model.keys() and (
+                isinstance(attention, CrossAttentionConfig)
+                or isinstance(attention, dict) and CrossAttentionConfig.model_fields.keys() <= attention.keys()
+            ):
+                return {**data, "model": model}
         source = training.get("load_model_path") or training.get("checkpoint_path")
         if source:
             saved = model_config_from_pt_data(torch.load(source, map_location="cpu", weights_only=True))
@@ -533,13 +739,24 @@ class Config(StrictModel):
 
 
 def merge_model_settings(saved: ModelSettings, overrides: dict) -> dict:
-    """Merge mappings recursively; lists are complete replacements."""
+    """A supplied level list sets depth. Existing positions inherit unspecified fields."""
     def merge(base, patch):
         result = dict(base)
         for key, value in patch.items():
             result[key] = merge(result[key], value) if isinstance(value, dict) and isinstance(result.get(key), dict) else value
         return result
-    return merge(saved.model_dump(), _normalize_cross_attention(overrides))
+    if uses_legacy_levels(overrides):
+        if "levels" in overrides:
+            raise ValueError("specify either model.levels or the legacy per-level settings")
+        return merge(saved.as_legacy_dict(), _normalize_cross_attention(overrides))
+    base = saved.model_dump()
+    result = merge(base, overrides)
+    if isinstance(overrides.get("levels"), (list, tuple)):
+        result["levels"] = [
+            merge(base["levels"][i], item) if i < len(base["levels"]) and isinstance(item, dict) else item
+            for i, item in enumerate(overrides["levels"])
+        ]
+    return result
 
 
 def config_from_pt_data(data: object) -> Config | None:

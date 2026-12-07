@@ -11,6 +11,16 @@ SWITCHED = (PIXEL, ("data", "search_mask_generation"), ("augmentation",),
 INHERITED_SWITCHES = (("augmentation", "drawing", "enabled"), ("augmentation", "hatch", "enabled"))
 # A categorical choice for one of these sections can also have tunable children.
 BRANCH_PATHS = (*SWITCHED, *LEVEL_LISTS, ATTENTION)
+STAGES = ("model", "levels")
+DEPTH = ("model", "num_levels")
+HAS_ATTENTION = ("model", "_has_cross_attention")
+OPTIONAL_BLOCKS = {("drawing", "transformer"), ("hatch", "transformer"), ("matching", "cross_attention")}
+
+
+def is_branch(path):
+    if path[:2] == STAGES:
+        return len(path) <= 4 or (len(path) == 5 and path[3:5] in OPTIONAL_BLOCKS)
+    return path in BRANCH_PATHS
 
 
 def effective_value(path, value):
@@ -18,7 +28,7 @@ def effective_value(path, value):
     return value is not False if path in INHERITED_SWITCHES else value
 
 
-def conditions(path):
+def conditions(path, *, legacy=False):
     """Yield the controller and its active-value test for this config path."""
     for branch in SWITCHED:
         switch = branch + ("enabled",)
@@ -36,8 +46,18 @@ def conditions(path):
             if isinstance(index, int):
                 yield levels, lambda entries, i=index: entries is not None and i < len(entries)
     if path[:3] == ATTENTION + ("hatch_scales",):
-        yield ATTENTION + ("levels",), truth
-    if len(path) == 4 and path[:2] in TRANSFORMERS:
+        yield (ATTENTION + ("levels",) if legacy else HAS_ATTENTION), truth
+    if path[:2] == STAGES and len(path) > 2:
+        yield DEPTH, lambda count: path[2] < count
+        if (len(path) > 4 and path[3] == "matching") or path[3:] == ("hatch", "pool_size"):
+            matching = (*path[:3], "matching")
+            yield matching, lambda block: block is not None
+            if path != matching + ("dim",):
+                yield matching + ("dim",), truth
+        if len(path) > 5 and path[3:5] in OPTIONAL_BLOCKS:
+            yield path[:5], lambda block: block is not None
+    if (len(path) == 4 and path[:2] in TRANSFORMERS
+            or len(path) == 6 and path[:2] == STAGES and path[4] == "transformer"):
         if path[-1] == "global_downsample":
             yield path[:-1] + ("window_size",), lambda size: size is not None
         if path[-1] == "min_axis_tokens":

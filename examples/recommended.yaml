@@ -1,65 +1,82 @@
 # Recommended starting point for training on your own dataset.
 # Tune training settings for your data and hardware.
 model:
+  levels:
+    - drawing:
+        channels: 64
+        residual_blocks: 1
+      hatch:
+        channels: 64
+        residual_blocks: 1
+        pool_size: 2
+      matching:
+        dim: 64
+        feature_dim: 16
+        initial_gate: 0.3
+        lightweight: true
+    - drawing:
+        channels: 128
+        residual_blocks: 1
+      hatch:
+        channels: 128
+        residual_blocks: 1
+        pool_size: 4
+      matching:
+        dim: 128
+        feature_dim: 24
+        initial_gate: 0.3
+        cross_attention:
+          num_heads: 4
+          downsample: 2
+          token_budget: 16
+          dropout: 0.0
+          initial_gate: 0.01
+    - drawing:
+        channels: 256
+        residual_blocks: 1
+        transformer:
+          num_heads: 8
+          num_blocks: 5
+          downsample: 2
+          window_size: 14
+          global_downsample: 4
+          mlp_ratio: 8.0
+          dropout: 0.0
+          initial_gate: 0.02
+      hatch:
+        channels: 256
+        residual_blocks: 1
+        pool_size: 6
+        transformer:
+          num_heads: 8
+          num_blocks: 5
+          downsample: 2
+          min_axis_tokens: 6
+          mlp_ratio: 8.0
+          dropout: 0.1
+          initial_gate: 0.02
+      matching:
+        dim: 256
+        feature_dim: 32
+        initial_gate: 1.0
+        cross_attention:
+          num_heads: 4
+          downsample: 2
+          token_budget: 36
+          dropout: 0.0
+          initial_gate: 0.01
+
+  matcher_channels: [256, 128]
   pixel_correlation:
     enabled: true
     hidden_channels: 32
     downsample: 2
-  drawing_channels: [64, 128, 256]
-  hatch_channels: [64, 128, 256]
-  hatch_pool_sizes: [2, 4, 6]
-
-  match_dims: [64, 128, 256]
-  match_feature_dims: [16, 24, 32]
-  match_gate_initial_values: [0.3, 0.3, 1.0]
-  matcher_channels: [256, 128]
-  lightweight_matching_levels: [0]
-
-  drawing_residual_blocks: [1, 1, 1]
-  hatch_residual_blocks: [1, 1, 1]
-
   group_norm_groups_drawings: 8
   group_norm_groups_hatchings: 8
-
   kernel_size: 3
   downsample_stride: 2
-
   cross_attention:
     hatch_scales: [0.5, 1.0, 2.0]
-    levels:
-      - level: 1
-        num_heads: 4
-        downsample: 2
-        token_budget: 16
-        dropout: 0.0
-        initial_gate: 0.01
-      - level: 2
-        num_heads: 4
-        downsample: 2
-        token_budget: 36
-        dropout: 0.0
-        initial_gate: 0.01
-
-  transformers:
-    - level: 2
-      num_heads: 8
-      num_blocks: 5
-      downsample: 2
-      window_size: 14
-      global_downsample: 4
-      mlp_ratio: 8.0
-      dropout: 0.0
-      initial_gate: 0.02
-
-  hatch_transformers:
-    - level: 2
-      num_heads: 8
-      num_blocks: 5
-      downsample: 2
-      min_axis_tokens: 6
-      mlp_ratio: 8.0
-      dropout: 0.1
-      initial_gate: 0.02
 
 training:
   pixel_correlation_lr_multiplier: 1.0

@@ -126,35 +126,50 @@ Call `model.clear_inference_cache()` to release the features, or after editing
 weights in place. Loading a state dict, entering training mode or moving the
 model to another device or dtype clears both caches automatically.
 
-## Cross-attention matching
+## Model levels and cross-attention
 
-Optional cross-attention compares drawing locations with individual pooled hatch
-tokens. Enable it for selected matching levels in your YAML configuration:
+`model.levels` lists the encoder stages from the original resolution to the deepest stage.
+Each entry defines the drawing encoder, legend encoder and matching at that resolution.
+The list length sets the model depth. Add a `transformer` under either encoder or
+`cross_attention` under `matching` to enable that block at the given level.
+Python uses the same structure, for example `config.model.levels[1].hatch.pool_size`.
+Each entry defaults to a matching gate of 0.01. The presets explicitly use
+`initial_gate: 1.0` on their deepest level.
+For a new model, set `matching: null` or omit the block to skip matching at an
+intermediate stage. When inheriting a trained architecture, use explicit
+`null` to remove its matcher. Both encoders still compute features for deeper stages. The deepest
+stage of each model requires matching with positive `dim` and `feature_dim`.
+Older configurations with `matching.dim: 0` also load.
 
 ```yaml
 model:
+  levels:
+    - drawing: {channels: 64, residual_blocks: 1}
+      hatch: {channels: 64, residual_blocks: 1, pool_size: 2}
+      matching: {dim: 64, feature_dim: 16, initial_gate: 0.3, lightweight: true}
+    - drawing: {channels: 128, residual_blocks: 1}
+      hatch: {channels: 128, residual_blocks: 1, pool_size: 4}
+      matching:
+        dim: 128
+        feature_dim: 24
+        initial_gate: 1.0
+        cross_attention: {num_heads: 4, downsample: 2, token_budget: 36}
   cross_attention:
     hatch_scales: [0.5, 1.0, 2.0]
-    levels:
-      - level: 2
-        num_heads: 4
-        downsample: 2
-        token_budget: 36
-        dropout: 0.0
-        initial_gate: 0.01
 ```
 
-Levels are zero-based and must have a positive `match_dims[level]`, divisible by
+Indices start at zero. Cross-attention requires a positive `matching.dim` divisible by
 `num_heads`. Queries come from the drawing. With its `token_budget`, the model
 pools the legend feature map to a grid fitted to its aspect ratio and embeds the
 2D cell centers. A budget of 36 gives a 3×12 grid on an 8×32 feature map and a
 6×6 grid on a large square. The short axis keeps at least two cells when the
 input and budget allow it. Global matching and FiLM use the separate
-`hatch_pool_sizes[level]` square pool of the native legend.
+`hatch.pool_size` square pool of the native legend at that level.
 
 `cross_attention.hatch_scales` defaults to `[1.0]` and applies to all listed
 levels. A new model starts with cross-attention disabled when the block is omitted.
-To disable inherited levels and scales, set `cross_attention: {hatch_scales: [1.0], levels: []}`.
+To disable inherited cross-attention, set `matching.cross_attention: null` on its
+levels and set the shared `cross_attention.hatch_scales` to `[1.0]`.
 Sizes that round to the same pixel dimensions share one pass. With several
 scales, each drawing location blends their matches with learned weights and
 can give its weight to a zero-match option. `downsample` reduces the query
@@ -163,7 +178,7 @@ level's trainable gate. The drawing encoder and decoder run once per pair.
 Keyed inference reuses the legend features for all scales. Optional pixel
 correlation still uses the native legend.
 
-On `lightweight_matching_levels`, the decoder receives a channel-wise product
+On levels with `matching.lightweight: true`, the decoder receives a channel-wise product
 of projected drawing and legend features. Other levels use the dense matcher
 configured by `matcher_channels`.
 
@@ -319,7 +334,8 @@ python -m hatchfinder.tune examples/tune.yaml
 `devices: [0, 1]` runs one independent training process per GPU on the same
 machine. Indices refer to devices visible to the launching process, including
 an existing `CUDA_VISIBLE_DEVICES` mask. Use `[0]` for one GPU or `[cpu]` for
-a CPU study. `max_trials` includes the base config and failed configurations.
+a CPU study. A successful control run counts toward `max_trials`. Failed
+workers count toward `max_attempts`.
 Each new trial uses the original weight source, a fresh optimizer and the
 training seed from the base config. To change the architecture when starting
 from pretrained weights, use `training.load_new_model_config: true`.
@@ -333,7 +349,7 @@ from pretrained weights, use `training.load_new_model_config: true`.
 
 Every entry in `parameters` sets the same value at all its `paths`. Use separate
 entries for independent changes. Paths can address list entries such as
-`model.transformers[0].dropout` or whole values such as `model.matcher_channels`
+`model.levels[2].drawing.transformer.dropout` or whole values such as `model.matcher_channels`
 with `values: [[256, 64], [256, 128]]`. Each entry takes one of these domains.
 
 - `values: [0, 1, 2]` supplies explicit alternatives.
@@ -342,6 +358,18 @@ with `values: [[256, 64], [256, 128]]`. Each entry takes one of these domains.
 - `range: {min: 0.0001, max: 0.001, scale: log}` supplies a continuous range
   for random, evolutionary and TPE searches. The default scale is `linear`.
   Evolution mutates near the parent's value in the selected scale.
+
+To search model depth, use the integer search path `model.num_levels` with
+values such as `[2, 3, 4]`. Each trial takes that many levels in order from the
+base config followed by any templates in `tune.extra_levels`. The control trial
+uses the original base depth. Parameters belonging to deeper levels or disabled
+blocks are skipped. Shortening a model drops the blocks on the omitted stages.
+To search an optional block, give its path alternatives
+such as `[null, {num_heads: 4}]` and tune its fields independently.
+For example, `model.levels[0].matching` accepts
+`values: [null, {dim: 64, feature_dim: 16}]`. A null choice skips the matching
+parameters and `hatch.pool_size` on that level.
+The saved training config contains only the levels selected for that trial.
 
 The study stores the original `tune.yaml` verbatim, a resolved `base_config.yaml`,
 per-trial configs and checkpoints, and a ranked `results.csv`. The table records
@@ -490,11 +518,12 @@ output:
   directory: ../runs/correlation_experiment
 ```
 
-Omitted `model` fields inherit the source settings. Nested mappings merge by
-field, while lists replace the complete source list: `transformers: []` removes
-all drawing transformers. Omitted fields inside newly supplied list entries use
-their standard defaults. Changes are validated after merging; when changing the
-number of levels, update all corresponding per-level lists and attention levels.
+Omitted `model` fields inherit the source settings. A supplied `levels` list
+sets the new depth. Each existing position inherits its omitted fields, so
+`levels: [{}, {}, {hatch: {channels: 192}}]` changes just the third level
+of a three-level source. Append a complete entry to grow the model, shorten
+the list to remove trailing stages, or set a block to `null` to remove it.
+Earlier YAML files and weights with parallel per-level lists still load.
 Training, data, runtime and output settings come from the current configuration.
 
 Compatible layers retain their trained weights; new or incompatible layers keep

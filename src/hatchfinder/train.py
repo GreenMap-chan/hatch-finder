@@ -170,7 +170,7 @@ class Train:
             if saved is None:
                 raise ValueError("Architecture transfer requires a .pt file with model configuration")
             config.model = ModelSettings.model_validate(merge_model_settings(
-                saved, config.model.model_dump(exclude_unset=True),
+                saved, config.model.transfer_overrides(),
             ))
             return config, False
         if checkpoint_path is not None:
@@ -246,20 +246,17 @@ class Train:
             )
             weights_model_config = model_config_from_pt_data(weights)
             if weights_model_config is not None:
-                for field in ("transformers", "hatch_transformers"):
-                    saved_by_level = {
-                        settings.level: settings
-                        for settings in getattr(weights_model_config, field)
-                    }
-                    for settings in getattr(config.model, field):
-                        if "dropout" not in settings.model_fields_set:
+                for index, stage in enumerate(config.model.levels):
+                    for branch in ("drawing", "hatch"):
+                        block = getattr(stage, branch).transformer
+                        if block is None or "dropout" not in block.model_fields_set:
                             continue
-                        if settings.level not in saved_by_level:
-                            raise ValueError(
-                                f"Cannot override {field} dropout at level {settings.level}: "
-                                "the loaded model has no transformer at this level"
-                            )
-                        saved_by_level[settings.level].dropout = settings.dropout
+                        saved = (getattr(weights_model_config.levels[index], branch).transformer
+                                 if index < len(weights_model_config.levels) else None)
+                        if saved is None:
+                            raise ValueError(f"Cannot override {branch} dropout at level {index}: "
+                                             "the loaded model has no transformer at this level")
+                        saved.dropout = block.dropout
                 config.model = weights_model_config
 
         return config, dataset_changed

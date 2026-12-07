@@ -15,7 +15,8 @@ class DrawingEncoder(nn.Module):
 
         in_channels = 4  # RGB + mask
 
-        for i, out_channels in enumerate(config.drawing_channels):
+        for i, stage in enumerate(config.levels):
+            out_channels = stage.drawing.channels
             layers = [
                 nn.Conv2d(
                     in_channels=in_channels,
@@ -39,7 +40,7 @@ class DrawingEncoder(nn.Module):
                 nn.GELU(),
             ]
 
-            for _ in range(config.drawing_residual_blocks[i]):
+            for _ in range(stage.drawing.residual_blocks):
                 layers.append(
                     ResidualBlock(
                         channels=out_channels,
@@ -52,13 +53,12 @@ class DrawingEncoder(nn.Module):
             in_channels = out_channels
 
         # Transformer-блоки для выбранных уровней
-        for transformer_config in config.transformers:
-            level = transformer_config.level
-
-            self.transformers[str(level)] = SpatialTransformer(
-                channels=config.drawing_channels[level],
-                **transformer_config.model_dump(exclude={"level"}),
-            )
+        for level, stage in enumerate(config.levels):
+            if stage.drawing.transformer is not None:
+                self.transformers[str(level)] = SpatialTransformer(
+                    channels=stage.drawing.channels,
+                    **stage.drawing.transformer.model_dump(exclude={"level"}),
+                )
 
     def forward(
         self,

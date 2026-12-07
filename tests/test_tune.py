@@ -172,9 +172,9 @@ class TuneTests(unittest.TestCase):
     def test_continuous_architecture_falls_back_to_feasible_endpoint(self):
         path = self.root / "base.yaml"
         base = yaml.safe_load(path.read_text())
-        base["model"]["transformers"] = [{"level": 2, "mlp_ratio": 4.0}]
+        base["model"]["levels"][2]["drawing"]["transformer"] = {"mlp_ratio": 4.0}
         path.write_text(yaml.safe_dump(base))
-        ratio = "model.transformers[0].mlp_ratio"
+        ratio = "model.levels[2].drawing.transformer.mlp_ratio"
         self.spec.update(algorithm="random", parameters=[{"paths": [ratio], "range": {"min": 1.0, "max": 1000.0}}])
         search, space = self.setup_search()
         cap = space.parameter_count(space.config({ratio: 1.0}))
@@ -456,6 +456,7 @@ class TuneTests(unittest.TestCase):
     def test_nested_switches_neutralize_incompatible_inherited_defaults(self):
         base_file = self.root / "base.yaml"
         base = yaml.safe_load(base_file.read_text())
+        base["model"] = load_config(base_file).model.as_legacy_dict()
         base["model"]["cross_attention"] = {"levels": [{"level": 2}], "hatch_scales": [1.0, 2.0]}
         base["model"]["transformers"] = [{"level": 2, "num_blocks": 2, "window_size": 8, "global_downsample": 2}]
         base["training"]["pixel_correlation_lr_multiplier"] = 0.1

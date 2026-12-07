@@ -1,0 +1,251 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+
+from hatchfinder import Config, HatchFinder, ModelSettings, save_config
+from hatchfinder.architecture_transfer import transfer_weights
+from hatchfinder.config import load_config
+from hatchfinder.tuning.space import SearchSpace, TuneSettings
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def level(channels):
+    return {
+        "drawing": {"channels": channels, "residual_blocks": 0},
+        "hatch": {"channels": channels, "pool_size": 2, "residual_blocks": 0},
+        "matching": {"dim": 8, "feature_dim": 4, "initial_gate": 1.0},
+    }
+
+
+class ModelLevelTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.base = Config(
+            model={"levels": [level(8), level(16)], "matcher_channels": [16]},
+            data={"dataset": ROOT / "examples/sample_dataset"}, runtime={"device": "cpu"},
+        )
+        self.path = self.root / "base.yaml"
+        save_config(self.base, self.path)
+
+    def space(self, *parameters, extra=()):
+        return SearchSpace(TuneSettings(
+            base_config=self.path, output_dir=self.root, algorithm="random", devices=["cpu"],
+            max_trials=8, parameters=list(parameters), extra_levels=list(extra),
+        ))
+
+    def test_partial_transfer_overlay_changes_depth_and_can_remove_a_block(self):
+        base = self.base.model.with_overrides({"levels": [{}, {"hatch": {"transformer": {"num_heads": 4}}}]})
+        weights = self.root / "model.pt"
+        HatchFinder(Config(model=base)).save_weights(weights)
+        grown = Config.model_validate({
+            "training": {"load_new_model_config": True, "load_model_path": weights},
+            "model": {"levels": [{}, {"hatch": {"transformer": {"dropout": .2}}}, level(24)]},
+        }).model
+        self.assertEqual(grown.levels[1].hatch.transformer.num_heads, 4)
+        self.assertEqual(grown.levels[1].hatch.transformer.dropout, .2)
+        self.assertEqual(grown.levels[0], base.levels[0])
+        reduced = grown.with_overrides({"levels": [{}, {"hatch": {"transformer": None}}]})
+        self.assertEqual(reduced, self.base.model)
+        with self.assertRaises(ValueError):
+            base.with_overrides({"levels": [{}, {}, {"matching": {"dim": 8}}]})
+
+    def test_nested_config_forward_backward_and_legacy_weights(self):
+        config = self.base.model.with_overrides({"levels": [
+            {"drawing": {"transformer": {"num_heads": 2}}, "matching": {"lightweight": True}},
+            {"matching": {"cross_attention": {"num_heads": 2}}},
+        ]})
+        self.assertEqual(config, ModelSettings.model_validate(config.as_legacy_dict()))
+        with self.assertRaisesRegex(ValueError, "either model.levels"):
+            ModelSettings.model_validate({**config.model_dump(), "match_dims": [8, 8]})
+        model = HatchFinder(Config(model=config), device="cpu")
+        x = (torch.randn(1, 3, 15, 17), torch.ones(1, 1, 15, 17), torch.randn(1, 3, 7, 9))
+        y = model(*x)
+        y.mean().backward()
+        self.assertEqual(y.shape, (1, 1, 15, 17))
+        path = self.root / "weights.pt"
+        torch.save({"model_state_dict": model.state_dict(), "model_config": config.as_legacy_dict()}, path)
+        restored = HatchFinder(load_model_path=path, device="cpu")
+        with torch.no_grad():
+            torch.testing.assert_close(restored.eval()(*x), model.eval()(*x), rtol=0, atol=0)
+
+    def test_partial_legacy_python_override_preserves_saved_depth_and_widths(self):
+        weights = self.root / "source.pt"
+        HatchFinder(self.base).save_weights(weights)
+        config = Config(model=ModelSettings(transformers=[{"level": 1, "num_heads": 4}]),
+                        training={"load_model_path": weights, "load_new_model_config": True})
+        self.assertEqual(config.model.drawing_channels, [8, 16])
+        self.assertEqual(config.model.levels[1].drawing.transformer.num_heads, 4)
+
+    def test_optional_matching_yaml_transfer_and_deepest_requirement(self):
+        first, last = level(8), level(16)
+        del first["matching"]
+        model = ModelSettings(levels=[first, last])
+        self.assertIsNone(model.levels[0].matching)
+        save_config(Config(model=model), self.path)
+        self.assertIn("matching: null", self.path.read_text(encoding="utf-8"))
+        self.assertEqual(load_config(self.path).model, model)
+        self.assertEqual(model.match_dims, [0, 8])
+        self.assertEqual(model.drawing_match_dim(0), 0)
+        self.assertEqual(model.cross_attention.levels, [])
+
+        weights = self.root / "source.pt"
+        source = HatchFinder(self.base)
+        source.save_weights(weights)
+        options = {"load_new_model_config": True, "load_model_path": weights}
+        disabled = Config(model={"levels": [{"matching": None}, {}]}, training=options)
+        self.assertIsNone(disabled.model.levels[0].matching)
+        transferred = HatchFinder(disabled, device="cpu")
+        transfer_weights(transferred, weights)
+        torch.testing.assert_close(transferred.hatch_projections["1"].weight,
+                                   source.hatch_projections["1"].weight, rtol=0, atol=0)
+        inherited = Config(model={"levels": [{}, {}]}, training=options)
+        self.assertEqual(inherited.model, self.base.model)
+        enabled = disabled.model.with_overrides({"levels": [{"matching": last["matching"]}, {}]})
+        self.assertEqual(enabled, self.base.model)
+        for stages in ([first], [last, {**first, "matching": None}]):
+            with self.assertRaisesRegex(ValueError, "deepest matching level"):
+                ModelSettings(levels=stages)
+        with self.assertRaisesRegex(ValueError, "deepest matching level"):
+            self.base.model.with_overrides({"levels": [{}, {"matching": None}]})
+
+    def test_null_matching_preserves_legacy_predictions_and_encoder_gradients(self):
+        cfg = self.base.model.with_overrides({"levels": [{"matching": None}, {}]})
+        target = HatchFinder(Config(model=cfg), device="cpu").eval()
+        # Older configs could keep nonzero dormant widths and gates for a disabled matcher.
+        old = cfg.with_overrides({"levels": [{"matching": {"dim": 0, "feature_dim": 12, "initial_gate": .37}}, {}]})
+        source = HatchFinder(Config(model=old), device="cpu").eval()
+        self.assertEqual(set(source.state_dict()), set(target.state_dict()))
+        for bank in (target.hatch_projections, target.drawing_projections, target.output_comparison.matchers,
+                     target.heatmap_decoder.match_gates, target.heatmap_decoder.films, target.cross_attention):
+            self.assertNotIn("0", bank)
+        path = self.root / "model.pt"
+        source.save_weights(path)
+        target.load_model(path)
+        torch.save({"config": {"model": old.as_legacy_dict()}, "model_state_dict": source.state_dict(),
+                    "epoch": 0, "best_metric": .3, "patience_counter": 0}, path)
+        target.load_checkpoint(None, None, path)
+        inputs = (torch.randn(1, 3, 15, 17), torch.ones(1, 1, 15, 17), torch.randn(1, 3, 7, 9))
+        with torch.no_grad():
+            expected = source(*inputs)
+        actual = target(*inputs)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        actual.mean().backward()
+        for encoder in (target.hatch_encoder, target.drawing_encoder):
+            self.assertGreater(encoder.blocks[0][0].weight.grad.abs().sum().item(), 0)
+
+    def test_tuner_skips_every_matching_child_when_parent_is_null(self):
+        parent = "model.levels[0].matching"
+        dim, feature, attention = (parent + "." + s for s in ("dim", "feature_dim", "cross_attention"))
+        pool = "model.levels[0].hatch.pool_size"
+        scales = "model.cross_attention.hatch_scales"
+        self.base.model.levels[0].matching = None
+        save_config(self.base, self.path)
+        space = self.space(
+            {"paths": [scales], "values": [[1.0], [.5, 1.0]]},
+            {"paths": [attention + ".token_budget"], "values": [4, 8]},
+            {"paths": [dim, feature], "values": [4, 8]},
+            {"paths": [pool], "values": [2, 4]},
+            {"paths": [attention], "values": [None, {"num_heads": 2}]},
+            {"paths": [parent], "values": [None, {"dim": 8, "feature_dim": 8}]},
+        )
+        self.assertEqual(space.baseline, {parent: None})
+        stale = {parent: None, dim: 8, feature: 8, attention: {"num_heads": 2},
+                 attention + ".token_budget": 4, pool: 4, scales: [.5, 1.0]}
+        self.assertEqual(space.project(stale), space.baseline)
+        self.assertEqual(space.key(stale), space.key(space.baseline))
+        self.assertIsNone(space.config(stale).model.levels[0].matching)
+        active = {**stale, parent: {"dim": 8, "feature_dim": 8}}
+        chosen = space.config(active).model
+        self.assertEqual(chosen.levels[0].matching.cross_attention.token_budget, 4)
+        self.assertEqual(chosen.levels[0].hatch.pool_size, 4)
+        self.assertEqual(chosen.cross_attention.hatch_scales, [.5, 1.0])
+
+    def test_tuner_equates_null_and_legacy_zero_width_without_losing_enabled_width_choices(self):
+        matching = "model.levels[0].matching"
+        dim = matching + ".dim"
+        dormant = {"dim": 0, "feature_dim": 4}
+        space = self.space({"paths": [matching], "values": [None, dormant]},
+                           {"paths": [dim], "values": [0, 8]})
+        off = {matching: None}
+        zero = {matching: dormant, dim: 0}
+        on = {matching: dormant, dim: 8}
+        self.assertEqual(space.key(off), space.key(zero))
+        self.assertEqual(space.model_key(off), space.model_key(zero))
+        self.assertNotEqual(space.key(off), space.key(on))
+        self.assertIsNone(space.config(zero).model.levels[0].matching)
+        self.assertEqual(space.config(on).model.levels[0].matching.feature_dim, 4)
+
+    def test_unsorted_legacy_modules_restore_optimizer_slots_by_parameter_name(self):
+        source = self.base.model.with_overrides({"transformers": [{"level": 1}, {"level": 0}]})
+        legacy = source.as_legacy_dict()
+        self.assertEqual([x["level"] for x in legacy["transformers"]], [1, 0])
+        old = HatchFinder(Config(model=source), device="cpu")
+        blocks = old.drawing_encoder.transformers
+        old.drawing_encoder.transformers = torch.nn.ModuleDict({"1": blocks["1"], "0": blocks["0"]})
+        old_optimizer = torch.optim.AdamW(old.parameters())
+        for i, p in enumerate(old.parameters(), start=1):
+            p.grad = torch.full_like(p, i / 100)
+        old_optimizer.step()
+        path = self.root / "old.pt"
+        torch.save({"config": {"model": legacy}, "model_state_dict": old.state_dict(),
+                    "optimizer_state_dict": old_optimizer.state_dict(), "epoch": 1,
+                    "best_metric": .3, "patience_counter": 0}, path)
+        new = HatchFinder(load_model_path=path, device="cpu")
+        optimizer = torch.optim.AdamW(new.parameters())
+        new.load_checkpoint(optimizer, None, path)
+        old_parameters = dict(old.named_parameters())
+        for name, p in new.named_parameters():
+            torch.testing.assert_close(optimizer.state[p]["exp_avg"],
+                                       old_optimizer.state[old_parameters[name]]["exp_avg"], rtol=0, atol=0)
+
+    def test_depth_and_optional_blocks_control_children_and_shared_scales(self):
+        depth = "model.num_levels"
+        branch = "model.levels[2].matching.cross_attention"
+        width = "model.levels[2].drawing.channels"
+        budget = branch + ".token_budget"
+        scales = "model.cross_attention.hatch_scales"
+        space = self.space(
+            {"paths": [scales], "values": [[1.0], [.5, 1.0]]},
+            {"paths": [budget], "values": [4, 8]},
+            {"paths": [branch], "values": [None, {"num_heads": 2}]},
+            {"paths": [width], "values": [8, 16]},
+            {"paths": [depth], "range": {"min": 1, "max": 3, "step": 1}}, extra=[level(8)],
+        )
+        self.assertEqual(space.baseline, {depth: 2})
+        point = {depth: 1, branch: {"num_heads": 2}, scales: [.5, 1.0], budget: 8, width: 16}
+        self.assertEqual(space.key(point), space.key({depth: 1}))
+        self.assertEqual(len(space.config(point).model.levels), 1)
+        point[depth] = 3
+        full = space.config(point).model
+        self.assertEqual(full.levels[2].matching.cross_attention.token_budget, 8)
+        self.assertEqual(full.levels[2].drawing.channels, 16)
+        self.assertEqual(full.cross_attention.hatch_scales, [.5, 1.0])
+        self.assertNotIn("num_levels", full.model_dump())
+        point[branch] = None
+        self.assertNotIn(scales, space.project(point))
+        self.assertNotIn(budget, space.project(point))
+        self.assertEqual(space.config(point).model.cross_attention.hatch_scales, [1.0])
+        self.assertEqual(load_config(self.path).model, self.base.model)
+        for invalid in ([0, 1], [1, 4], [1, 2.5]):
+            with self.assertRaises(ValueError):
+                self.space({"paths": [depth], "values": invalid}, extra=[level(8)])
+
+    def test_whole_level_options_can_add_stages_with_independently_tuned_children(self):
+        stages, width = "model.levels", "model.levels[2].hatch.pool_size"
+        short, long = [level(8)], [level(8), level(16), level(24)]
+        space = self.space({"paths": [width], "values": [2, 4]},
+                           {"paths": [stages], "values": [short, long]})
+        self.assertEqual(space.key({stages: short, width: 4}), space.key({stages: short}))
+        self.assertEqual(space.config({stages: long, width: 4}).model.levels[2].hatch.pool_size, 4)
+        with self.assertRaisesRegex(ValueError, "unknown parameter"):
+            self.space({"paths": ["model.levels[5].drawing.channels"], "values": [8]})
+
+
+if __name__ == "__main__":
+    unittest.main()

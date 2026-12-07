@@ -63,45 +63,27 @@ class HatchFinder(nn.Module):
         self.output_comparison = OutputComparison(model_config)
         self.heatmap_decoder = HeatmapDecoder(model_config)
 
+        matching_levels = [(index, stage, match) for index, stage in enumerate(model_config.levels)
+                           if (match := stage.enabled_matching) is not None]
         self.hatch_projections = nn.ModuleDict({
-            str(level): nn.Linear(
-                hatch_channels
-                * hatch_pool_size
-                * hatch_pool_size,
-                match_dim,
-            )
-            for level, (hatch_channels, hatch_pool_size, match_dim) in enumerate(zip(
-                model_config.hatch_channels,
-                model_config.hatch_pool_sizes,
-                model_config.match_dims,
-            ))
-            if match_dim > 0
+            str(index): nn.Linear(stage.hatch.channels * stage.hatch.pool_size ** 2, match.dim)
+            for index, stage, match in matching_levels
         })
-
         self.drawing_projections = nn.ModuleDict({
-            str(level): nn.Conv2d(
-                channels,
-                model_config.drawing_match_dim(level),
-                kernel_size=1,
-            )
-            for level, (channels, match_dim) in enumerate(zip(
-                model_config.drawing_channels,
-                model_config.match_dims,
-            ))
-            if match_dim > 0
+            str(index): nn.Conv2d(stage.drawing.channels, model_config.drawing_match_dim(index), kernel_size=1)
+            for index, stage, _ in matching_levels
         })
-
         self.cross_attention = nn.ModuleDict({
-            str(settings.level): CrossAttention(
-                hatch_channels=model_config.hatch_channels[settings.level],
-                match_dim=model_config.match_dims[settings.level],
-                output_dim=model_config.match_feature_dims[settings.level],
-                settings=settings,
+            str(index): CrossAttention(
+                hatch_channels=stage.hatch.channels,
+                match_dim=match.dim,
+                output_dim=match.feature_dim,
+                settings=match.cross_attention,
                 multiscale=len(model_config.cross_attention.hatch_scales) > 1,
             )
-            for settings in model_config.cross_attention.levels
+            for index, stage, match in matching_levels if match.cross_attention is not None
         })
-        self.last_local_level = max((a.level for a in model_config.cross_attention.levels), default=None)
+        self.last_local_level = max(map(int, self.cross_attention), default=None)
 
         self.pixel_correlation = (
             PixelCorrelation(model_config.pixel_correlation)
@@ -185,7 +167,7 @@ class HatchFinder(nn.Module):
             tuple(max(1, round(side * scale)) for side in native_size)
             for scale in self.config.model.cross_attention.hatch_scales
         }
-        vectors = [None] * len(self.config.model.match_dims)
+        vectors = [None] * len(self.config.model.levels)
         tokens = {key: [] for key in self.cross_attention}
         # Native features serve FiLM and global matching, even when 1x is omitted.
         for size in [native_size, *sorted(sizes - {native_size})]:
@@ -199,7 +181,7 @@ class HatchFinder(nn.Module):
             for level, feature in enumerate(self.hatch_encoder(scaled, last_level=last_level)):
                 key = str(level)
                 if size == native_size and key in self.hatch_projections:
-                    pooled = F.adaptive_avg_pool2d(feature, self.config.model.hatch_pool_sizes[level])
+                    pooled = F.adaptive_avg_pool2d(feature, self.config.model.levels[level].hatch.pool_size)
                     vectors[level] = self.hatch_projections[key](pooled.flatten(1))
                 if size in sizes and key in self.cross_attention:
                     tokens[key].append(self.cross_attention[key].encode_hatch(feature))

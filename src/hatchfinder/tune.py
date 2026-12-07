@@ -35,6 +35,8 @@ def _signature(settings, space):
     immutable = settings.model_dump(mode="json", include={"algorithm", "parameters", "seed", settings.algorithm})
     if settings.max_model_parameters is not None:
         immutable["max_model_parameters"] = settings.max_model_parameters
+    if space.extra_levels:
+        immutable["extra_levels"] = space.extra_levels
     # Protect against replacing the pretrained weights or manifests at the same path between runs.
     dataset = Path(space.base["data"]["dataset"])
     inputs = [dataset / split / "manifest.jsonl" for split in ("train", "valid")]
@@ -45,7 +47,9 @@ def _signature(settings, space):
     for path in inputs:
         with path.open("rb") as stream:
             digests.append(hashlib.file_digest(stream, "sha256").hexdigest())
-    return hashlib.sha256(value_key([immutable, space.base, digests]).encode()).hexdigest()
+    # Hash equivalent architectures identically across the YAML layout migration.
+    fingerprint_base = {**space.base, "model": space.legacy_base}
+    return hashlib.sha256(value_key([immutable, fingerprint_base, digests]).encode()).hexdigest()
 
 
 def _trial_dir(root: Path, trial: Trial) -> Path:

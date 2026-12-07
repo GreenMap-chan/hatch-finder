@@ -23,14 +23,10 @@ class OutputComparison(nn.Module):
 
         self.matchers = nn.ModuleDict({
             str(level): (
-                LightweightMatcher(config.drawing_match_dim(level), *dims)
-                if level in config.lightweight_matching_levels else self._create_matcher(*dims)
+                LightweightMatcher(config.drawing_match_dim(level), match.dim, match.feature_dim)
+                if match.lightweight else self._create_matcher(match.dim, match.feature_dim)
             )
-            for level, dims in enumerate(zip(
-                config.match_dims,
-                config.match_feature_dims,
-            ))
-            if dims[0] > 0
+            for level, stage in enumerate(config.levels) if (match := stage.enabled_matching) is not None
         })
 
     def _create_matcher(
