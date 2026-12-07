@@ -92,18 +92,54 @@ class TuneTests(unittest.TestCase):
         search, space = self.setup_search()
         original = _signature(search.settings, space)
         self.assertEqual(search.settings.attempt_limit, 40)
-        for invalid in (0, -1, True, 2.5, "5"):
-            self.spec["max_attempts"] = invalid
-            with self.assertRaisesRegex(ValueError, "max_attempts"):
-                self.setup_search()
-        for limit, effective in [(None, 2), (7, 7)]:
-            self.spec.update(max_trials=1, max_attempts=limit)
+        for field in ("max_trials", "max_attempts"):
+            for invalid in (0, -1, True, 2.5, "5"):
+                with patch.dict(self.spec, {field: invalid}), self.assertRaisesRegex(ValueError, field):
+                    self.setup_search()
+        for target, limit, effective in [(1, None, 2), (1, 7, 7), (None, 7, 7), (None, None, None)]:
+            self.spec.update(max_trials=target, max_attempts=limit)
             search, space = self.setup_search()
             self.assertEqual(search.settings.attempt_limit, effective)
             self.assertEqual(_signature(search.settings, space), original)
             with redirect_stdout(io.StringIO()) as output:
                 tune(self.path, dry_run=True)
-            self.assertIn(f"max_attempts={effective}", output.getvalue())
+            self.assertIn(f"max_trials={target or 'unlimited'}, max_attempts={effective or 'unlimited'}", output.getvalue())
+
+    def test_unlimited_search_resumes_after_interrupt_and_exhausts_candidates(self):
+        rates = [0.0003, 0.0004, 0.0005]
+        self.spec.update(devices=["cpu"], algorithm="tpe", tpe={"startup_trials": 1},
+                         max_trials=None, max_attempts=None, parameters=[{"paths": [LR], "values": rates}])
+        self.setup_search()
+        launched = []
+
+        def launch(directory, device, mask):
+            launched.append(int(directory.name))
+            if launched == [0, 1]:
+                return SimpleNamespace(stdin=io.BytesIO(), poll=lambda: None, terminate=lambda: None, wait=lambda timeout: 0)
+            write_json(directory / "result.json", {"status": "completed", "best_valid_loss": 0.2, "best_epoch": 1})
+            return SimpleNamespace(stdin=io.BytesIO(), poll=lambda: 0)
+
+        with patch("hatchfinder.tune._launch", side_effect=launch):
+            with patch("hatchfinder.tune.time.sleep", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                tune(self.path)
+            saved = read_json(self.root / "study/study.json")["trials"]
+            self.assertEqual([t["status"] for t in saved], ["completed", "pending"])
+
+            self.spec["max_attempts"] = 2
+            self.setup_search()
+            with redirect_stdout(io.StringIO()) as output:
+                tune(self.path)
+            self.assertIn("2/unlimited completed, 2/2 started (max_attempts reached)", output.getvalue())
+            self.assertEqual(launched, [0, 1, 1])
+
+            self.spec["max_attempts"] = None
+            self.setup_search()
+            with redirect_stdout(io.StringIO()) as output:
+                finished = tune(self.path)
+            self.assertIn("3/unlimited completed, 3/unlimited started (no more candidates from the search)", output.getvalue())
+            self.assertEqual({t.params[LR] for t in finished}, set(rates))
+            self.assertEqual(tune(self.path), finished)
+            self.assertEqual(launched, [0, 1, 1, 2])
 
     def test_limit_counts_architecture_inherited_from_weights(self):
         base_path = self.root / "base.yaml"

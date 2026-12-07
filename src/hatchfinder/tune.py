@@ -182,9 +182,11 @@ def _run(settings, original, space, search, devices):
             report_blocked = True
 
     _recover_reservations(root, space, trials)
-    if settings.max_trials < sum(t.counts_towards_budget for t in trials):
+    max_trials = settings.max_trials
+    max_attempts = settings.attempt_limit
+    if max_trials is not None and sum(t.counts_towards_budget for t in trials) > max_trials:
         raise ValueError("max_trials is below the number of completed and reserved trials")
-    if settings.attempt_limit < sum(t.counts_as_attempt for t in trials):
+    if max_attempts is not None and sum(t.counts_as_attempt for t in trials) > max_attempts:
         raise ValueError("max_attempts is below the number of trials already started")
     persist()
     active = {}
@@ -202,10 +204,12 @@ def _run(settings, original, space, search, devices):
             for device, mask in devices.items():
                 if device in active:
                     continue
-                can_start = sum(t.counts_as_attempt for t in trials) < settings.attempt_limit
+                can_start = max_attempts is None or sum(t.counts_as_attempt for t in trials) < max_attempts
                 trial = next((t for t in trials if t.status == "pending" and (t.counts_as_attempt or can_start)), None)
                 if trial is None:
-                    if not can_start or sum(t.counts_towards_budget for t in trials) >= settings.max_trials:
+                    if not can_start or (
+                        max_trials is not None and sum(t.counts_towards_budget for t in trials) >= max_trials
+                    ):
                         break
                     point = search.ask(trials)
                     if point is None:
@@ -270,14 +274,14 @@ def _run(settings, original, space, search, devices):
             persist()
     completed = sum(t.status == "completed" for t in trials)
     started = sum(t.counts_as_attempt for t in trials)
-    if completed >= settings.max_trials:
+    if max_trials is not None and completed >= max_trials:
         reason = "max_trials reached"
-    elif started >= settings.attempt_limit:
+    elif max_attempts is not None and started >= max_attempts:
         reason = "max_attempts reached"
     else:
         reason = "no more candidates from the search"
-    print(f"Study finished: {completed}/{settings.max_trials} completed, "
-          f"{started}/{settings.attempt_limit} started ({reason}).", flush=True)
+    print(f"Study finished: {completed}/{max_trials or 'unlimited'} completed, "
+          f"{started}/{max_attempts or 'unlimited'} started ({reason}).", flush=True)
     return trials
 
 
@@ -289,8 +293,8 @@ def tune(config_path: Path | str, *, dry_run: bool = False) -> list[Trial]:
     devices = _devices(settings.devices)
     search = Search(settings, space)
     if dry_run:
-        print(f"{settings.algorithm}, devices={settings.devices}, max_trials={settings.max_trials}, "
-              f"max_attempts={settings.attempt_limit}")
+        print(f"{settings.algorithm}, devices={settings.devices}, max_trials={settings.max_trials or 'unlimited'}, "
+              f"max_attempts={settings.attempt_limit or 'unlimited'}")
         print(f"Baseline: {space.baseline}")
         if settings.max_model_parameters is not None:
             count = space.parameter_count(baseline)

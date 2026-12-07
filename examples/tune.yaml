@@ -3,8 +3,9 @@ tune:
   output_dir: ../runs/tuning
   algorithm: coordinate             # coordinate, random, evolution, tpe
   devices: [0, 1]                   # CUDA indices visible to this process, or [cpu].
-  max_trials: 32                    # Target number of completed trials across all devices.
-  max_attempts: 40                  # Maximum trials started, including failures such as CUDA OOM.
+  max_trials: 32                    # Completed trials across all devices. Use null for no completion limit.
+  max_attempts: 40                  # Started trials, including failures. null uses ceil(1.25 * max_trials).
+                                    # Set both limits to null to search until interrupted or out of candidates.
   max_model_parameters: 30000000    # Inclusive cap on model parameters. Use null to disable.
   seed: 42                          # Search seed. Training uses the seed in base_config.
   resume: true

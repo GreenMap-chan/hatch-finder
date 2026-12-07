@@ -176,7 +176,7 @@ class TuneSettings(StrictModel):
     output_dir: Path
     algorithm: Literal["coordinate", "random", "evolution", "tpe"]
     devices: list[Annotated[int, Field(strict=True, ge=0)] | Literal["cpu"]] = Field(min_length=1)
-    max_trials: int = Field(gt=0, strict=True)
+    max_trials: int | None = Field(gt=0, strict=True)
     max_attempts: int | None = Field(default=None, gt=0, strict=True)
     max_model_parameters: int | None = Field(default=None, gt=0, strict=True)
     seed: int = 42
@@ -187,8 +187,8 @@ class TuneSettings(StrictModel):
     tpe: TpeOptions = Field(default_factory=TpeOptions)
 
     @property
-    def attempt_limit(self) -> int:
-        if self.max_attempts is not None:
+    def attempt_limit(self) -> int | None:
+        if self.max_attempts is not None or self.max_trials is None:
             return self.max_attempts
         return self.max_trials + (self.max_trials + 3) // 4
 
