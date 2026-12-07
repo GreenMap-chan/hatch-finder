@@ -21,6 +21,7 @@ from .conditions import (
     ATTENTION, DEPTH, HAS_ATTENTION, INHERITED_SWITCHES, LEVEL_LISTS, STAGES,
     TRANSFORMERS, conditions, effective_value, is_branch, is_matching_switch,
 )
+from .constraints import ArchitectureConstraints
 
 
 def value_key(value) -> str:
@@ -52,8 +53,8 @@ class NumericRange(StrictModel):
 
     @model_validator(mode="after")
     def check_range(self):
-        if self.min >= self.max:
-            raise ValueError("range.min must be less than range.max")
+        if self.min > self.max:
+            raise ValueError("range.min must not exceed range.max")
         if self.scale == "log" and (self.min <= 0 or self.step is not None):
             raise ValueError("log ranges require min > 0 and no additive step; use values for a log grid")
         if self.step is not None and not (self.min.is_integer() and self.step.is_integer()):
@@ -63,6 +64,8 @@ class NumericRange(StrictModel):
 
     @property
     def size(self) -> int | None:
+        if self.min == self.max:
+            return 1
         if self.step is None:
             return None
         span = Fraction(str(self.max)) - Fraction(str(self.min))
@@ -90,6 +93,8 @@ class Parameter(StrictModel):
         if self.values is not None:
             return self.values[index]
         r = self.range
+        if r.step is None and r.min == r.max:
+            return r.min
         value = Fraction(str(r.min)) + index * Fraction(str(r.step))
         return int(value) if value.denominator == 1 else float(value)
 
@@ -103,6 +108,8 @@ class Parameter(StrictModel):
         if type(value) not in (int, float) or self.size is None:
             return None
         r = self.range
+        if r.step is None:
+            return 0 if value == r.min else None
         offset = (Fraction(str(value)) - Fraction(str(r.min))) / Fraction(str(r.step))
         index = round(offset)
         if 0 <= index < self.size and self.at(index) == value:
@@ -117,6 +124,18 @@ class Parameter(StrictModel):
         return None
 
     def check_field(self, adapter: TypeAdapter, path: str):
+        domain = self.range
+        if domain is not None and domain.step is None:
+            # Nullable fields and fields such as imgsz can offer several input
+            # types. Only the scalar numeric alternatives matter for a range.
+            schema = adapter.json_schema()
+            types = {option.get("type") for option in schema.get("anyOf", [schema])}
+            if "integer" in types and "number" not in types:
+                if domain.scale == "log":
+                    raise ValueError(f"{path}: use explicit values for logarithmically spaced integers")
+                if not (domain.min.is_integer() and domain.max.is_integer()):
+                    raise ValueError(f"{path}: an integer range without step requires integer min and max")
+                self.range = domain.model_copy(update={"step": 1.0})
         if self.values is not None:
             samples = self.values
         elif self.size is not None:
@@ -177,8 +196,6 @@ class TuneSettings(StrictModel):
     def check_study(self):
         if len(set(self.devices)) != len(self.devices) or ("cpu" in self.devices and len(self.devices) > 1):
             raise ValueError("devices must be distinct GPU indices or [cpu]")
-        if self.algorithm == "coordinate" and any(p.size is None for p in self.parameters):
-            raise ValueError("coordinate search requires values or a range with step")
         return self
 
 
@@ -414,6 +431,8 @@ class SearchSpace:
                     param.check_field(_field_adapter(base, parts, legacy_model, self.max_depth), path)
                 if parts[:2] == STAGES and len(parts) > 2:
                     stage_axes.setdefault(parts[2], {})[parts[3:]] = param
+            if settings.algorithm == "coordinate" and param.size is None:
+                raise ValueError(f"coordinate search requires values or an explicit step for {', '.join(param.paths)}")
         self._level_defaults = list(self.base["model"].get("levels", ()))
         self._new_axis_defaults = {}
         if depth is not None:
@@ -445,6 +464,8 @@ class SearchSpace:
         self.has_section_choices = any(is_branch(parts) for parts in self.parts.values())
         self.baseline = self.project({})
         self._parameter_counts: dict[str, int] = {}
+        self.constraints = ArchitectureConstraints(self)
+        self.constraints.check_ranges()
 
     def _sampling_orders(self):
         # A controller can itself be set by a whole-section categorical choice.
@@ -474,6 +495,10 @@ class SearchSpace:
             if i in model_axes:
                 model_axes.update(dependencies[i])
         first = sorted(order, key=lambda i: i not in model_axes)
+        self.controllers = {}
+        for i in order:
+            parents = {self.parameters[j].paths[0] for j in dependencies[i]}
+            self.controllers[self.parameters[i].paths[0]] = parents.union(*(self.controllers[p] for p in parents))
         return [self.parameters[i] for i in order], [self.parameters[i] for i in first], len(model_axes)
 
     def model_key(self, point):

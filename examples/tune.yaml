@@ -10,7 +10,7 @@ tune:
   resume: true
   parameters:
     - paths: [model.num_levels]
-      range: {min: 2, max: 4, step: 1}
+      range: {min: 2, max: 4}
     # Define the fourth level for trials that select it. A single value fixes a field.
     - paths: ["model.levels[3].drawing.channels", "model.levels[3].hatch.channels", "model.levels[3].matching.dim"]
       values: [128]

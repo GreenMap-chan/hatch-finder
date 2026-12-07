@@ -15,6 +15,22 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+def odd_kernel(size: int) -> bool:
+    return size % 2 == 1
+
+
+def divisible_width(width: int, divisor: int) -> bool:
+    return divisor > 0 and width % divisor == 0
+
+
+def transformer_width(width: int, heads: int) -> bool:
+    return divisible_width(width, heads) and width % 4 == 0
+
+
+def supports_window_attention(num_blocks: int, window_size: int | None) -> bool:
+    return window_size is None or num_blocks >= 2
+
+
 class ImageAugmentationOverrides(StrictModel):
     """None means inherit the shared augmentation setting."""
 
@@ -177,7 +193,7 @@ class TransformerBlockSettings(StrictModel):
     def validate_windows(self) -> "TransformerBlockSettings":
         if self.global_downsample is not None and self.window_size is None:
             raise ValueError("global_downsample requires window_size")
-        if self.window_size is not None and self.num_blocks < 2:
+        if not supports_window_attention(self.num_blocks, self.window_size):
             raise ValueError("window_size requires at least one local and one global block")
         return self
 
@@ -469,18 +485,18 @@ class ModelSettings(_SharedModelSettings):
 
     @model_validator(mode="after")
     def validate_architecture(self):
-        if self.kernel_size % 2 == 0:
+        if not odd_kernel(self.kernel_size):
             raise ValueError("kernel_size must be odd")
         for index, stage in enumerate(self.levels):
             for name, encoder, groups in (
                 ("drawing", stage.drawing, self.group_norm_groups_drawings),
                 ("hatch", stage.hatch, self.group_norm_groups_hatchings),
             ):
-                if encoder.channels % groups:
+                if not divisible_width(encoder.channels, groups):
                     raise ValueError(f"level {index}: {name} channels must be divisible by their GroupNorm groups")
                 block = encoder.transformer
                 if block is not None:
-                    if encoder.channels % block.num_heads or encoder.channels % 4:
+                    if not transformer_width(encoder.channels, block.num_heads):
                         raise ValueError(f"level {index}: {name} transformer channels must be divisible by 4 and num_heads")
                     if encoder.channels * block.mlp_ratio < 1:
                         raise ValueError(f"level {index}: transformer feedforward dimension must be at least 1")
@@ -491,7 +507,7 @@ class ModelSettings(_SharedModelSettings):
                 raise ValueError(f"level {index}: enabled matching levels must have positive feature_dim")
             if not match.dim and (match.lightweight or match.cross_attention is not None):
                 raise ValueError(f"level {index}: lightweight and cross_attention require an enabled matching level")
-            if match.cross_attention is not None and match.dim % match.cross_attention.num_heads:
+            if match.cross_attention is not None and not divisible_width(match.dim, match.cross_attention.num_heads):
                 raise ValueError(f"level {index}: cross_attention match_dim must be divisible by num_heads")
         if self.levels[-1].enabled_matching is None:
             raise ValueError("the deepest matching level must be enabled")

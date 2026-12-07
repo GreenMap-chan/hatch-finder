@@ -362,6 +362,12 @@ with `values: [[256, 64], [256, 128]]`. Each entry takes one of these domains.
   for random, evolutionary and TPE searches. The default scale is `linear`.
   Evolution mutates near the parent's value in the selected scale.
 
+For an integer field, `range: {min: 3, max: 7}` uses a step of one. All four
+algorithms filter the grid by the active architecture. For example, that range
+offers kernel sizes 3, 5 and 7. A channel range of 48–64 offers 48, 56 and 64
+with eight GroupNorm groups, and 48 and 64 with sixteen groups. Attention heads
+must divide their feature width. An explicit `step` further narrows the grid.
+
 To search model depth, use the integer search path `model.num_levels` with
 values such as `[2, 3, 4]`.
 Parameters belonging to deeper levels or disabled

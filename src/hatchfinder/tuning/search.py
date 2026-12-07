@@ -154,8 +154,8 @@ class Search:
                         inherited = next((path for path in active if path in point), None)
                         if active and (p.paths[0] in changes or inherited is None):
                             point = _update(point, p, _sample(p, rng, point.get(inherited)))
-                    point = self.space.project(point)
-                    if model_allowed(point) and self.space.key(point) not in seen:
+                    point = self.space.constraints.proposal(self.space.project(point), rng=rng)
+                    if point is not None and model_allowed(point) and self.space.key(point) not in seen:
                         return point
         return self._random_unseen(seen, rng, blocked_models)
 
@@ -169,8 +169,11 @@ class Search:
                 continue
             best = incumbent
             waiting = incumbent.status in {"pending", "running"}
-            for i in range(parameter.size):
+            for i in self.space.constraints.coordinate_indices(parameter, current):
                 point = self.space.project(_update(current, parameter, parameter.at(i)), in_domain=True)
+                point = self.space.constraints.proposal(point, incumbent=current, parameter=parameter)
+                if point is None:
+                    continue
                 trial = seen.get(self.space.key(point))
                 if trial is None:
                     if model_allowed(point):
@@ -206,7 +209,8 @@ class Search:
         return encoded
 
     def _random_unseen(self, seen, rng, blocked_models, anchors=None, *, all_axes=False):
-        if not blocked_models and not self.space.has_section_choices and not any(self.space.guards.values()) and all(
+        constraints = self.space.constraints
+        if not (blocked_models or constraints.names or self.space.has_section_choices or any(self.space.guards.values())) and all(
             p.size is not None for p in self.parameters
         ):
             # Pick an unused mixed-radix index without building the Cartesian product.
@@ -234,9 +238,12 @@ class Search:
         # Walk only active axes. Visiting finite alternatives lazily also finds
         # the last unseen combination without enumerating dormant dimensions.
         order = self.space.model_first_order if blocked_models else self.space.sampling_order
+        model_prefix = sum(p.paths[0] not in constraints.names
+                           for p in self.space.model_first_order[:self.space.model_prefix_length])
+        order = [p for p in order if p.paths[0] not in constraints.names]
 
         def visit(axis, point):
-            if blocked_models and axis == self.space.model_prefix_length and self.space.model_key(point) in blocked_models:
+            if blocked_models and axis == model_prefix and self.space.model_key(point) in blocked_models:
                 return None
             if axis == len(order):
                 return self.space.project(point) if self.space.key(point) not in seen else None
@@ -258,6 +265,8 @@ class Search:
                     return candidate
             return None
 
+        if constraints.names:
+            return constraints.solve(rng=rng, accept=lambda geometry: visit(0, geometry))
         return visit(0, {})
 
     def _tpe(self, seen, rng, model_allowed):
@@ -298,7 +307,8 @@ class Search:
                 else:
                     value = suggestion.suggest_float(name, p.range.min, p.range.max, log=p.range.scale == "log")
                 point = _update(point, p, value)
-            if model_allowed(point) and self.space.key(point) not in seen:
-                return self.space.project(point)
+            point = self.space.constraints.proposal(self.space.project(point), rng=rng)
+            if point is not None and model_allowed(point) and self.space.key(point) not in seen:
+                return point
             study.tell(suggestion, state=optuna.trial.TrialState.FAIL)
         return None

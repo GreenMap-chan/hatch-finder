@@ -356,6 +356,57 @@ class TuneTests(unittest.TestCase):
                 trials[-1].status, trials[-1].best_valid_loss = "running", None
                 self.assertNotIn(search.ask(trials), [t.params for t in trials])
 
+    def test_integer_range_without_step_matches_explicit_grid_for_all_algorithms(self):
+        path = "training.warmup_epochs"
+        for algorithm in ("coordinate", "random", "evolution", "tpe"):
+            with self.subTest(algorithm=algorithm):
+                domain = {"min": 0, "max": 2}
+                self.spec.update(algorithm=algorithm, parameters=[{"paths": [path], "range": domain}],
+                                 evolution={"population_size": 2}, tpe={"startup_trials": 1})
+                search, space = self.setup_search()
+                trials = []
+                for i in range(3):
+                    point = search.ask(trials)
+                    self.assertIs(type(point[path]), int)
+                    self.assertEqual(space.config(point).training.warmup_epochs, point[path])
+                    trials.append(Trial(i, point, "completed", best_valid_loss=1.0))
+                self.assertEqual({t.params[path] for t in trials}, {0, 1, 2})
+                self.assertIsNone(search.ask(trials))
+                domain["step"] = 1
+                explicit, other = self.setup_search()
+                self.assertEqual(_signature(search.settings, space), _signature(explicit.settings, other))
+
+    def test_step_inference_uses_numeric_field_schema_and_respects_linked_paths(self):
+        floating = "model.levels[1].drawing.transformer.mlp_ratio"
+        optional_int = "model.levels[1].drawing.transformer.window_size"
+        domain = {"min": 2, "max": 4}
+        self.spec.update(algorithm="tpe", parameters=[
+            {"paths": [path], "range": domain} for path in (floating, optional_int, "data.imgsz")
+        ] + [{"paths": ["model.matcher_channels[0]"], "range": {"min": 16, "max": 48, "step": 16}}])
+        _, space = self.setup_search()
+        ratio, window, size, channels = space.parameters
+        self.assertIsNone(ratio.size)
+        self.assertEqual(ratio.encode(2.7), 2.7)
+        for parameter in (window, size):
+            self.assertEqual([parameter.at(i) for i in range(parameter.size)], [2, 3, 4])
+        self.assertEqual([channels.at(i) for i in range(channels.size)], [16, 32, 48])
+        for paths in ([floating, optional_int], [optional_int, floating]):
+            self.spec.update(algorithm="coordinate", parameters=[{"paths": paths, "range": domain}])
+            _, linked = self.setup_search()
+            self.assertEqual(linked.parameters[0].size, 3)
+
+    def test_integer_range_without_step_requires_integer_bounds_and_linear_scale(self):
+        path = "training.warmup_epochs"
+        for domain, message in [
+            ({"min": 0.5, "max": 2}, "integer min and max"),
+            ({"min": 1, "max": 2.5}, "integer min and max"),
+            ({"min": 1, "max": 4, "scale": "log"}, "logarithmically spaced integers"),
+        ]:
+            with self.subTest(domain=domain):
+                self.spec.update(algorithm="tpe", parameters=[{"paths": [path], "range": domain}])
+                with self.assertRaisesRegex(ValueError, f"{path}: .*{message}"):
+                    self.setup_search()
+
     def test_pixel_switch_collapses_off_trials_for_every_algorithm(self):
         switch = "model.pixel_correlation.enabled"
         width = "model.pixel_correlation.hidden_channels"
@@ -579,6 +630,7 @@ class TuneTests(unittest.TestCase):
         for path, domain in [
             (LR, {"values": [-0.5]}),
             ("training.warmup_epochs", {"range": {"min": 0.5, "max": 2, "step": 0.5}}),
+            ("runtime.enable_cudnn_sdp", {"range": {"min": 0, "max": 1}}),
             ("model.matcher_channels[0]", {"values": ["wide"]}),
         ]:
             with self.subTest(path=path):

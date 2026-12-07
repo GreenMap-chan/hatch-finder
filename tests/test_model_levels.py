@@ -323,7 +323,7 @@ class ModelLevelTests(unittest.TestCase):
             {"paths": ["model.levels[2].hatch.channels", "model.levels[2].matching.dim"], "values": [8]},
             {"paths": ["model.levels[2].hatch.pool_size"], "values": [2]},
             {"paths": ["model.levels[2].matching.feature_dim"], "values": [4]},
-            {"paths": [depth], "range": {"min": 1, "max": 3, "step": 1}},
+            {"paths": [depth], "range": {"min": 1, "max": 3}},
         )
         self.assertEqual(space.baseline, {depth: 2})
         point = {depth: 1, branch: {"num_heads": 2}, scales: [.5, 1.0], budget: 8, width: 16}
