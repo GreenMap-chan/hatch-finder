@@ -12,7 +12,7 @@ import yaml
 import torch
 from PIL import Image
 
-from hatchfinder.tune import _devices, tune
+from hatchfinder.tune import _devices, _signature, tune
 from hatchfinder.tuning.files import read_json, write_json
 from hatchfinder.tuning.search import Search, Trial
 from hatchfinder.tuning.space import Parameter, SearchSpace, load_settings
@@ -123,7 +123,7 @@ class TuneTests(unittest.TestCase):
         self.assertEqual(config.augmentation.hatch.blur_probability, 0.5)
         self.assertEqual(config.model.matcher_channels[0], 16)
         self.assertEqual(config.training.freeze_epochs, {"drawing_encoder": 1, "hatch_encoder": 1})
-        for invalid in ("training.learnng_rate", "model.matcher_channels", "output.directory", "training.seed"):
+        for invalid in ("training.learnng_rate", "model.matcher_channels", "output.directory", "training.seed", "runtime.device"):
             with self.subTest(invalid=invalid):
                 self.spec["parameters"].append({"paths": [invalid], "values": [1]})
                 with self.assertRaises(ValueError):
@@ -132,6 +132,18 @@ class TuneTests(unittest.TestCase):
         self.spec["parameters"][0] = {"paths": [LR], "range": {"min": 0.0002, "max": 0.0004}}
         with self.assertRaisesRegex(ValueError, "coordinate"):
             self.setup_search()
+
+    def test_cudnn_sdp_sweep_and_compatibility_with_existing_studies(self):
+        path = "runtime.enable_cudnn_sdp"
+        self.spec["parameters"] = [{"paths": [path], "values": [False, True]}]
+        _, space = self.setup_search()
+        for value in (False, True):
+            self.assertIs(space.config({path: value}).runtime.enable_cudnn_sdp, value)
+        settings, _ = load_settings(self.path)
+        inherited = _signature(settings, space)
+        self.assertEqual(space.base["runtime"], {"device": "cpu"})  # Historical snapshot.
+        space.base["runtime"]["enable_cudnn_sdp"] = False
+        self.assertNotEqual(_signature(settings, space), inherited)
 
     def test_domain_validation_and_parent_child_freeze_rules(self):
         for path, domain in [

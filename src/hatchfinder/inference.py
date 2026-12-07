@@ -44,7 +44,7 @@ class FeatureCache:
         return features
 
 
-def _feature_context(device: torch.device):
+def _feature_context(device: torch.device, cudnn_sdp: bool | None):
     # Inspect the active scope so an external autocast works just like precision=.
     if hasattr(torch, "get_autocast_dtype"):
         dtype = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else None
@@ -52,8 +52,11 @@ def _feature_context(device: torch.device):
         dtype = torch.get_autocast_cpu_dtype() if torch.is_autocast_cpu_enabled() else None
     else:
         dtype = torch.get_autocast_gpu_dtype() if torch.is_autocast_enabled() else None
-    stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
-    return device, dtype, stream
+    if device.type != "cuda":
+        return device, dtype
+    if cudnn_sdp is None and hasattr(torch.backends.cuda, "cudnn_sdp_enabled"):
+        cudnn_sdp = torch.backends.cuda.cudnn_sdp_enabled()
+    return device, dtype, torch.cuda.current_stream(device).cuda_stream, cudnn_sdp
 
 
 def _autocast_context(device: torch.device, precision: InferencePrecision | None):
@@ -123,7 +126,7 @@ def infer(
             if drawing_key is None and hatch_key is None:
                 logits = model(model_drawing, model_mask, hatch_tensor)
             else:
-                context = _feature_context(model_drawing.device)
+                context = _feature_context(model_drawing.device, model.config.runtime.enable_cudnn_sdp)
                 if drawing_key is not None:
                     drawing_key = (drawing_key, drawing.size, scaled_drawing.size, padding, context)
                 if hatch_key is not None:

@@ -137,7 +137,7 @@ class Train:
         resume_overrides = resumable_settings & (config.training.model_fields_set | training_overrides.keys())
         output_specified = "directory" in config.output.model_fields_set or not isinstance(output_path, _Unset)
         dataset_specified = "dataset" in config.data.model_fields_set or not isinstance(dataset_path, _Unset)
-        device_specified = "device" in config.runtime.model_fields_set or not isinstance(device, _Unset)
+        runtime_overrides = config.runtime.model_dump(exclude_unset=True)
         window_overrides = config.data.search_mask_generation.model_dump(exclude_unset=True)
         size_overrides = config.data.model_dump(include={"imgsz", "rect"}, exclude_unset=True)
 
@@ -157,10 +157,8 @@ class Train:
                 "dataset": dataset_path,
             })
         if not isinstance(device, _Unset):
-            config.runtime = type(config.runtime).model_validate({
-                **config.runtime.model_dump(),
-                "device": device,
-            })
+            runtime_overrides["device"] = device
+            config.runtime = type(config.runtime).model_validate(runtime_overrides)
 
         checkpoint_path = config.training.checkpoint_path
         dataset_changed = False
@@ -230,8 +228,10 @@ class Train:
                     with (dataset / "valid" / "manifest.jsonl").open(encoding="utf-8") as manifest:
                         dataset_changed = any(not json.loads(row).get("search_mask") for row in manifest)
                 checkpoint_config.data.search_mask_generation = updated
-            if device_specified:
-                checkpoint_config.runtime.device = config.runtime.device
+            if runtime_overrides:
+                checkpoint_config.runtime = type(config.runtime).model_validate({
+                    **checkpoint_config.runtime.model_dump(exclude_unset=True), **runtime_overrides,
+                })
             checkpoint_config.training.checkpoint_path = checkpoint_path
             config = checkpoint_config
 
@@ -573,6 +573,9 @@ class Train:
         warmup_epochs = self.config.training.warmup_epochs
         self.logger.log(f"Model size: {self.model.get_model_size() / 1_000_000:.2f}M")
         self.logger.log(f"BF16 autocast: {'enabled' if self.bf16_enabled else 'disabled'}")
+        cudnn_sdp = self.config.runtime.enable_cudnn_sdp
+        if cudnn_sdp is not None and self.model.device.type == "cuda":
+            self.logger.log(f"cuDNN SDPA: {'allowed' if cudnn_sdp else 'disabled'}")
 
         train_loader, valid_loader = self._create_loaders()
 

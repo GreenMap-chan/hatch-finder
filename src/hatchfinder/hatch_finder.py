@@ -224,6 +224,7 @@ class HatchFinder(nn.Module):
             raise ValueError("Pixel correlation requires batch_size=1; use gradient accumulation")
 
         device = self.device
+        self.config.runtime.apply_cudnn_sdp(device)
         drawing = drawing.to(device, non_blocking=True)
         mask = mask.to(device, non_blocking=True)
         hatch = hatch.to(device, non_blocking=True)

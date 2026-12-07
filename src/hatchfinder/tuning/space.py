@@ -220,15 +220,18 @@ class SearchSpace:
         # In ordinary fine-tuning the saved architecture supplies defaults (including dropout).
         base, _ = Train._prepare_config(base, UNSET, UNSET, UNSET, {})
         self.base = base.model_dump(mode="json")
+        # An unset backend switch preserves both the snapshot and signature of older studies.
+        self.base["runtime"] = base.runtime.model_dump(mode="json", exclude_none=True)
         self.parameters = settings.parameters
         self.parts = {}
         self.baseline = {}
+        sections = {"training", "model", "augmentation", "data", "runtime"}
         fixed = {"training.checkpoint_path", "training.load_model_path", "training.load_new_model_config",
-                 "training.seed", "augmentation.seed", "data.dataset"}
+                 "training.seed", "augmentation.seed", "data.dataset", "runtime.device"}
         for param in self.parameters:
             for path in param.paths:
                 parts = _parts(path)
-                if len(parts) < 2 or parts[0] not in {"training", "model", "augmentation", "data"} or path in fixed:
+                if len(parts) < 2 or parts[0] not in sections or path in fixed:
                     raise ValueError(f"{path} cannot vary within a study")
                 if any(parts[:len(other)] == other or other[:len(parts)] == parts for other in self.parts.values()):
                     raise ValueError(f"duplicate or overlapping search path: {path}")

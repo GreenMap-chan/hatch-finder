@@ -6,6 +6,7 @@ import torch
 from PIL import Image
 
 from hatchfinder import CrossAttentionSettings, HatchFinder, load_config
+from hatchfinder.config import RuntimeSettings
 
 
 class InferenceCacheTests(unittest.TestCase):
@@ -60,6 +61,44 @@ class InferenceCacheTests(unittest.TestCase):
             self.assertEqual((d.call_count, h.call_count), (4, 3))
         reference = self.model.infer(*self.inputs, imgsz=48, rect=False, precision="bf16")
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+    def test_cpu_and_unset_sdp_policy_work_on_older_torch(self):
+        with patch.object(torch.backends.cuda, "enable_cudnn_sdp", None, create=True):
+            RuntimeSettings().apply_cudnn_sdp(torch.device("cuda"))
+            for value in (False, True):
+                settings = RuntimeSettings(enable_cudnn_sdp=value)
+                settings.apply_cudnn_sdp(torch.device("cpu"))
+                with self.assertRaisesRegex(RuntimeError, "runtime.enable_cudnn_sdp"):
+                    settings.apply_cudnn_sdp(torch.device("cuda"))
+
+    @unittest.skipUnless(torch.cuda.is_available() and hasattr(torch.backends.cuda, "enable_cudnn_sdp"),
+                         "requires CUDA with a configurable cuDNN SDPA backend")
+    def test_cudnn_sdp_policy_in_training_and_cached_inference(self):
+        backend = torch.backends.cuda
+        self.addCleanup(backend.enable_cudnn_sdp, backend.cudnn_sdp_enabled())
+        model = self.model.cuda()
+        observed = []
+        hook = model.cross_attention["2"].register_forward_pre_hook(
+            lambda module, inputs: observed.append(backend.cudnn_sdp_enabled()))
+        self.addCleanup(hook.remove)
+        backend.enable_cudnn_sdp(True)
+        model.config.runtime.enable_cudnn_sdp = False
+        drawing, mask, hatch = model.convert_images_to_tensors(*self.inputs)
+        model(drawing, mask, hatch).mean().backward()
+        grad = model.cross_attention["2"].query_projection.weight.grad
+        self.assertTrue(torch.isfinite(grad).all().item())
+        self.assertEqual(observed, [False])
+
+        with patch.object(model.hatch_encoder, "forward", wraps=model.hatch_encoder.forward) as encode:
+            for requested, ambient, calls in ((False, True, 1), (False, True, 1), (True, False, 2),
+                                              (None, False, 2), (None, True, 2)):
+                with self.subTest(requested=requested, ambient=ambient):
+                    backend.enable_cudnn_sdp(ambient)
+                    model.config.runtime.enable_cudnn_sdp = requested
+                    heatmap = model.infer(*self.inputs, drawing_key=0, hatch_key=0)
+                    self.assertTrue(torch.isfinite(heatmap).all().item())
+                    self.assertIs(observed[-1], ambient if requested is None else requested)
+                    self.assertEqual(encode.call_count, calls)
 
     def test_lru_and_cache_lifetime(self):
         def predict(key):

@@ -107,6 +107,7 @@ output:
 
 runtime:
   device: auto
+  enable_cudnn_sdp: null  # false disables cuDNN attention on CUDA. null keeps the PyTorch setting.
 
 augmentation:
   # Shared transforms use one decision and sampled parameters for both inputs.

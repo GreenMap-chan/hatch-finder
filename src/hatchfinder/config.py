@@ -466,6 +466,19 @@ class OutputSettings(StrictModel):
 
 class RuntimeSettings(StrictModel):
     device: Literal["auto", "cpu", "cuda"] = "auto"
+    enable_cudnn_sdp: bool | None = Field(default=None, strict=True)
+
+    def apply_cudnn_sdp(self, device: torch.device) -> None:
+        if self.enable_cudnn_sdp is None or device.type != "cuda":
+            return
+        setter = getattr(torch.backends.cuda, "enable_cudnn_sdp", None)
+        if setter is None:
+            raise RuntimeError(
+                "runtime.enable_cudnn_sdp requires torch.backends.cuda.enable_cudnn_sdp "
+                f"(unavailable in PyTorch {torch.__version__})"
+            )
+        if torch.backends.cuda.cudnn_sdp_enabled() != self.enable_cudnn_sdp:
+            setter(self.enable_cudnn_sdp)
 
     def resolve_device(self) -> torch.device:
         if self.device == "auto":
