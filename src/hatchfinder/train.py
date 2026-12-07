@@ -2,6 +2,7 @@ from .hatch_finder import HatchFinder
 from .logger import Logger
 
 from collections import Counter
+from collections.abc import Callable
 from fractions import Fraction
 import json
 import torch
@@ -563,7 +564,8 @@ class Train:
             )
             self.logger.log(f"Epoch {epoch + 1} search windows: {counts}")
 
-    def train(self):
+    def train(self, *, on_validation: Callable[[float, float | None], None] | None = None):
+        """Report epoch position and unrounded loss to on_validation, including skipped validations (None)."""
         epochs = self.config.training.epochs
         gradient_accum_steps = self.config.training.gradient_accumulation_steps
         patience = self.config.training.patience
@@ -591,6 +593,9 @@ class Train:
         # Workers inherit this before the first training batch, also on resume.
         train_loader.dataset.window_start_epoch = self.start_epoch
         val_loss = self._validation_metric(valid_loader, "Initial metrics - ")
+        if on_validation:
+            fraction = self.resume_progress["batches_completed"] / batch_count if self.resume_progress else 0
+            on_validation(self.start_epoch + fraction, val_loss)
         best_metric = self._ensure_best_checkpoint(scheduler, best_metric, val_loss)
         if best_metric is None:
             patience_counter = 0
@@ -617,6 +622,8 @@ class Train:
             # An extra validation iterator consumes a CPU RNG draw for worker seeds.
             with torch.random.fork_rng(devices=[], enabled=intermediate):
                 val_loss = self._validation_metric(valid_loader, position)
+            if on_validation:
+                on_validation(epoch + completed_batches / batch_count, val_loss)
             if val_loss is None:
                 return
             if last_scored_epoch != epoch:

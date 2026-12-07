@@ -304,6 +304,60 @@ convert_checkpoint_to_model(
 )
 ```
 
+### Tune training on multiple GPUs
+
+Start from an ordinary training config and describe the search in a separate
+[`tune.yaml`](examples/tune.yaml). Both paths in its `tune` section are
+relative to that file. Dataset and weight paths in the base config are
+relative to the base config. The standard installation includes Optuna for TPE.
+
+```shell
+python -m hatchfinder.tune examples/tune.yaml --dry-run
+python -m hatchfinder.tune examples/tune.yaml
+```
+
+`devices: [0, 1]` runs one independent training process per GPU on the same
+machine. Indices refer to devices visible to the launching process, including
+an existing `CUDA_VISIBLE_DEVICES` mask. Use `[0]` for one GPU or `[cpu]` for
+a CPU study. `max_trials` includes the base config and failed configurations.
+Each new trial uses the original weight source, a fresh optimizer and the
+training seed from the base config. To change the architecture when starting
+from pretrained weights, use `training.load_new_model_config: true`.
+
+| Algorithm | Selection |
+|---|---|
+| `coordinate` | Tests one parameter at a time in YAML order. Free devices share the current sweep. Once all its candidates finish, an improvement greater than `coordinate.min_delta` restarts the search at the first parameter. A full pass without improvement ends the study. |
+| `random` | Samples unique combinations until the budget or search space is exhausted. |
+| `evolution` | Starts with random samples. After `evolution.population_size` successful in-domain trials, selects parents from the best configurations and mutates parameters with `evolution.mutation_probability`. At least one mutable parameter is selected. |
+| `tpe` | Starts with random samples, then uses Optuna TPE once `tpe.startup_trials` in-domain results are available. Running trials are taken into account when allocating another GPU. |
+
+Every entry in `parameters` sets the same value at all its `paths`. Use separate
+entries for independent changes. Paths can address list entries such as
+`model.transformers[0].dropout` or whole values such as `model.matcher_channels`
+with `values: [[256, 64], [256, 128]]`. Each entry takes one of these domains.
+
+- `values: [0, 1, 2]` supplies explicit alternatives.
+- `range: {min: 0.0002, max: 0.0005, step: 0.00005}` supplies the grid
+  `min + k * step <= max`. For integer parameters use an integer step.
+- `range: {min: 0.0001, max: 0.001, scale: log}` supplies a continuous range
+  for random, evolutionary and TPE searches. The default scale is `linear`.
+  Evolution mutates near the parent's value in the selected scale.
+
+The study stores the original `tune.yaml` verbatim, a resolved `base_config.yaml`,
+per-trial configs and checkpoints, and a ranked `results.csv`. The table records
+initial validation loss, best finite loss, epoch (including fractional epochs)
+and the winning checkpoint path for each completed trial. Epoch zero denotes
+the starting weights. A trial requires a finite validation after training starts
+to enter the ranking. Use `best_config.yaml` to repeat the winning training.
+
+Run the same command with `resume: true` after an interruption. Completed trials
+are reused. An interrupted worker continues from its most advanced committed
+checkpoint, or restarts from the original weights if it has no checkpoint.
+You can change the devices and increase the budget. The search settings, base
+configuration, starting weights and dataset manifests are checked on resume.
+With asynchronous algorithms the order of completed trials can affect subsequent
+suggestions even with a fixed search seed.
+
 ## Dataset structure
 
 A dataset must contain separate `train` and `valid` splits. Each split has a

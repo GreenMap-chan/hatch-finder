@@ -29,7 +29,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
+    "filelock>=3",
     "numpy",
+    "optuna>=4",
     "Pillow>=10",
     "PyYAML>=6",
     "pydantic>=2",

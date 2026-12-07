@@ -1,0 +1,30 @@
+tune:
+  base_config: ./full_config.yaml   # Replace with the config for your training run.
+  output_dir: ../runs/tuning
+  algorithm: coordinate             # coordinate, random, evolution, tpe
+  devices: [0, 1]                   # CUDA indices visible to this process, or [cpu].
+  max_trials: 16                    # Total across all devices, including the baseline.
+  seed: 42                          # Search seed. Training uses the seed in base_config.
+  resume: true
+
+  parameters:
+    - paths: [training.learning_rate]
+      values: [0.0003, 0.0004, 0.0005]
+      # Stepped range for all algorithms
+      # range: {min: 0.0002, max: 0.0005, step: 0.00005}
+      # Continuous range for random, evolution and TPE
+      # range: {min: 0.0001, max: 0.001, scale: log}
+    - paths:
+        - training.freeze_epochs.drawing_encoder
+        - training.freeze_epochs.hatch_encoder
+      values: [0, 1, 2]
+    - paths: [training.warmup_epochs]
+      values: [1, 2, 3]
+
+  coordinate:
+    min_delta: 0.0
+  evolution:
+    population_size: 6
+    mutation_probability: 0.3
+  tpe:
+    startup_trials: 6
