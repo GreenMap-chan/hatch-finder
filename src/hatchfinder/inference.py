@@ -97,6 +97,7 @@ def infer(
     precision: InferencePrecision | None = None,
     drawing_key: Hashable | None = None,
     hatch_key: Hashable | None = None,
+    compute_pixel_correlation: bool | None = None,
 ) -> torch.Tensor:
     autocast = _autocast_context(model.device, precision)
     model.eval()
@@ -123,15 +124,17 @@ def infer(
             model_drawing = F.pad(drawing_tensor, padding, value=1.0)
             model_mask = F.pad(mask_tensor, padding, value=0.0)
         with autocast:
-            if drawing_key is None and hatch_key is None:
-                logits = model(model_drawing, model_mask, hatch_tensor)
-            else:
+            forward_kwargs = {}
+            if compute_pixel_correlation is not None:
+                forward_kwargs["compute_pixel_correlation"] = compute_pixel_correlation
+            if drawing_key is not None or hatch_key is not None:
                 context = _feature_context(model_drawing.device, model.config.runtime.enable_cudnn_sdp)
                 if drawing_key is not None:
                     drawing_key = (drawing_key, drawing.size, scaled_drawing.size, padding, context)
                 if hatch_key is not None:
                     hatch_key = (hatch_key, hatch.size, hatch_tensor.shape[-2:], context)
-                logits = model(model_drawing, model_mask, hatch_tensor, _feature_keys=(drawing_key, hatch_key))
+                forward_kwargs["_feature_keys"] = (drawing_key, hatch_key)
+            logits = model(model_drawing, model_mask, hatch_tensor, **forward_kwargs)
         if any(padding):
             left, _, top, _ = padding
             logits = logits[..., top:top + scaled_drawing.height, left:left + scaled_drawing.width]

@@ -1,8 +1,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
+from PIL import Image
 from pydantic import ValidationError
 
 from hatchfinder import HatchFinder, Train, load_config, PixelCorrelationSettings
@@ -92,6 +94,94 @@ class PixelCorrelationTests(unittest.TestCase):
                 restored = HatchFinder(load_model_path=path, device='cpu').eval()
                 self.assertEqual(restored.pixel_correlation is not None, enabled)
                 torch.testing.assert_close(model(*inputs), restored(*inputs), atol=0, rtol=0)
+
+    def test_infer_switch_is_local_and_keeps_correction_with_zero_maps(self):
+        torch.manual_seed(34)
+        model = HatchFinder(self.config()).eval()
+        branch = model.pixel_correlation
+        torch.nn.init.normal_(branch.head[-1].weight, std=0.25)
+        drawing = Image.new("RGB", (37, 29), "white")
+        drawing.paste("black", (9, 8, 21, 17))
+        hatch = drawing.crop((6, 4, 25, 20))
+        inputs = drawing, Image.new("L", drawing.size, 255), hatch
+        with patch.object(branch, "correlation_maps", return_value=(torch.zeros(1, 1, 7, 9),) * 2):
+            reference = model.infer(*inputs)
+        full = model.infer(*inputs)
+        self.assertFalse(torch.equal(full, reference))
+
+        with (patch.object(branch, "correlation_maps", wraps=branch.correlation_maps) as maps,
+              patch.object(model.hatch_encoder, "forward", wraps=model.hatch_encoder.forward) as encode):
+            for keys in ({}, {"drawing_key": 0, "hatch_key": 0}):
+                maps.reset_mock()
+                encode.reset_mock()
+                fast = model.infer(*inputs, compute_pixel_correlation=False, **keys)
+                maps.assert_not_called()
+                torch.testing.assert_close(fast, reference, rtol=0, atol=0)
+                torch.testing.assert_close(model.infer(*inputs, **keys), full, rtol=0, atol=0)
+                maps.assert_called_once()
+                self.assertEqual(encode.call_count, 1 if keys else 2)
+        with self.assertRaisesRegex(ValueError, "compute_pixel_correlation"):
+            model.infer(*inputs, compute_pixel_correlation="false")
+
+    def test_correction_only_trains_in_batches_and_survives_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.config()
+            config.model.pixel_correlation.compute_maps = False
+            config.training.batch_size = 2
+            config.output.directory = Path(directory)
+            trainer = Train(config)
+            model = trainer.model
+            branch = model.pixel_correlation
+            torch.nn.init.normal_(branch.head[-1].weight)
+            inputs = torch.rand(2, 3, 33, 41), torch.ones(2, 1, 33, 41), torch.rand(2, 3, 12, 8)
+            with patch.object(branch, "correlation_maps", side_effect=AssertionError("unexpected NCC")):
+                loss = model.get_example_loss(*inputs, torch.zeros_like(inputs[1]))[0]
+                loss.backward()
+            grad = branch.head[0].weight.grad
+            self.assertTrue(torch.isfinite(grad).all())
+            self.assertEqual(grad[:, :2].abs().sum().item(), 0)
+            self.assertGreater(grad[:, 2].abs().sum().item(), 0)
+            self.assertTrue(any(p is branch.head[0].weight for g in trainer.optimizer.param_groups for p in g["params"]))
+            with self.assertRaisesRegex(ValueError, "batch_size=1"):
+                model(*inputs, compute_pixel_correlation=True)
+
+            path = Path(directory) / "model.pt"
+            model.save_weights(path)
+            restored = HatchFinder(load_model_path=path, device="cpu")
+            self.assertFalse(restored.config.model.pixel_correlation.compute_maps)
+            self.assertIsNotNone(restored.pixel_correlation)
+            images = Image.new("RGB", (33, 41)), Image.new("L", (33, 41), 255), Image.new("RGB", (5, 9))
+            with patch.object(restored.pixel_correlation, "correlation_maps",
+                              wraps=restored.pixel_correlation.correlation_maps) as maps:
+                restored.infer(*images, compute_pixel_correlation=True)
+                restored.infer(*images)
+                self.assertEqual(maps.call_count, 1)
+
+    def test_legacy_enabled_models_keep_maps_and_allow_fine_tuning_without_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.config()
+            model = HatchFinder(config)
+            path = Path(directory) / "legacy.pt"
+            weights = config.model.as_legacy_dict()
+            del weights["pixel_correlation"]["compute_maps"]
+            torch.save({"model_config": weights, "model_state_dict": model.state_dict()}, path)
+            self.assertTrue(HatchFinder(load_model_path=path, device="cpu").config.model.pixel_correlation.uses_maps)
+            config.training.load_model_path = path
+            config.output.directory = Path(directory)
+            config.model.pixel_correlation.compute_maps = False
+            trainer = Train(config)
+            self.assertFalse(trainer.model.config.model.pixel_correlation.compute_maps)
+            torch.testing.assert_close(trainer.model.pixel_correlation.state_dict(), model.pixel_correlation.state_dict())
+
+    def test_infer_override_cannot_create_a_disabled_branch(self):
+        config = self.config()
+        config.model.pixel_correlation.enabled = False
+        model = HatchFinder(config)
+        inputs = Image.new("RGB", (24, 21)), Image.new("L", (24, 21), 255), Image.new("RGB", (5, 8))
+        expected = model.infer(*inputs)
+        for flag in (True, False):
+            torch.testing.assert_close(model.infer(*inputs, compute_pixel_correlation=flag), expected)
+        self.assertIsNone(model.pixel_correlation)
 
     def test_optimizer_scheduler_and_checkpoint_resume(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -229,7 +319,7 @@ class PixelCorrelationTests(unittest.TestCase):
                 self.assertAlmostEqual(centers[0, 0, 23, 23].item(), expected, delta=2e-4)
 
     def test_validation(self):
-        for arguments in [{'hidden_channels': 0}, {'downsample': 0}]:
+        for arguments in [{'hidden_channels': 0}, {'downsample': 0}, {'compute_maps': 'false'}]:
             with self.assertRaises(ValidationError):
                 PixelCorrelationSettings(**arguments)
         for multiplier in [0, float('inf'), float('nan')]:

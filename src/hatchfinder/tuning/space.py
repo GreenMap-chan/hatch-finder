@@ -25,13 +25,16 @@ from .constraints import ArchitectureConstraints
 
 
 def value_key(value) -> str:
-    """Canonical JSON also equates integer and float spellings of a number."""
+    """Canonical JSON for comparing trial parameters and study signatures."""
     def normalize(item):
         if isinstance(item, float) and item.is_integer():
             return int(item)
         if isinstance(item, list):
             return [normalize(v) for v in item]
         if isinstance(item, dict):
+            # Old studies and whole pixel_correlation choices implicitly computed both maps.
+            if "enabled" in item and item.get("compute_maps") is True:
+                item = {k: v for k, v in item.items() if k != "compute_maps"}
             return {k: normalize(v) for k, v in item.items()}
         return item
     return json.dumps(normalize(value), sort_keys=True, allow_nan=False, separators=(",", ":"))
@@ -449,7 +452,8 @@ class SearchSpace:
                     parent, child = sorted((parts, other), key=len)
                     if child[:len(parent)] == parent and (child == parent or not is_branch(parent)):
                         raise ValueError(f"duplicate or overlapping search path: {path}")
-                if parts[0] == "model" and source and not base.training.load_new_model_config:
+                if (parts[0] == "model" and source and not base.training.load_new_model_config
+                        and path != "model.pixel_correlation.compute_maps"):
                     if not re.fullmatch(r"model\.(?:(?:hatch_transformers|transformers)\[\d+\]|levels\[\d+\]\.(?:drawing|hatch)\.transformer)\.dropout", path):
                         raise ValueError(f"set training.load_new_model_config: true to tune {path} from weights")
                 self.parts[path] = parts
@@ -813,6 +817,6 @@ class SearchSpace:
     def config(self, point: dict) -> Config:
         data = self._config_data(self.project(point))
         config = Config.model_validate(data)
-        if config.model.pixel_correlation.enabled and config.training.batch_size != 1:
+        if config.model.pixel_correlation.uses_maps and config.training.batch_size != 1:
             raise ValueError("pixel correlation requires training.batch_size=1")
         return config

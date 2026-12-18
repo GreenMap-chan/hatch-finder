@@ -64,7 +64,8 @@ model:
 
   matcher_channels: [256, 64]
   pixel_correlation:
-    enabled: false
+    enabled: false  # Enable the learned correction head.
+    compute_maps: true  # Set false to use only decoder logits with two zero maps.
     hidden_channels: 16
     downsample: 4
   group_norm_groups_drawings: 8

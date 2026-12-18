@@ -261,9 +261,16 @@ def _normalize_cross_attention(settings: dict) -> dict:
 
 
 class PixelCorrelationSettings(StrictModel):
+    """The correction head can run with or without the two template similarity maps."""
+
     enabled: bool = False
+    compute_maps: bool = Field(default=True, strict=True)
     hidden_channels: int = Field(default=16, gt=0)
     downsample: int = Field(default=4, gt=0)
+
+    @property
+    def uses_maps(self) -> bool:
+        return self.enabled and self.compute_maps
 
 
 class _SharedModelSettings(StrictModel):

@@ -202,10 +202,17 @@ class HatchFinder(nn.Module):
     def convert_images_to_tensors(self, drawing: Image.Image, mask: Image.Image, hatch: Image.Image):
         return inference.convert_images_to_tensors(self, drawing, mask, hatch)
 
-    def forward(self, drawing: torch.Tensor, mask: torch.Tensor, hatch: torch.Tensor, *, _feature_keys=None):
+    def forward(
+        self, drawing: torch.Tensor, mask: torch.Tensor, hatch: torch.Tensor, *,
+        compute_pixel_correlation: bool | None = None, _feature_keys=None,
+    ):
         self._validate_inputs(drawing, mask, hatch)
 
-        if self.pixel_correlation is not None and drawing.shape[0] != 1:
+        if compute_pixel_correlation is None:
+            compute_pixel_correlation = self.config.model.pixel_correlation.compute_maps
+        elif not isinstance(compute_pixel_correlation, bool):
+            raise ValueError("compute_pixel_correlation must be a bool or None")
+        if self.pixel_correlation is not None and compute_pixel_correlation and drawing.shape[0] != 1:
             raise ValueError("Pixel correlation requires batch_size=1; use gradient accumulation")
 
         device = self.device
@@ -241,7 +248,7 @@ class HatchFinder(nn.Module):
         )
 
         if self.pixel_correlation is not None:
-            logits = logits + self.pixel_correlation(drawing, hatch, logits)
+            logits = logits + self.pixel_correlation(drawing, hatch, logits, compute_maps=compute_pixel_correlation)
         return logits
 
     def infer(
@@ -257,6 +264,7 @@ class HatchFinder(nn.Module):
         precision: inference.InferencePrecision | None = None,
         drawing_key: Hashable | None = None,
         hatch_key: Hashable | None = None,
+        compute_pixel_correlation: bool | None = None,
     ) -> torch.Tensor:
         """Fit the inputs to imgsz and return probabilities at the original drawing size.
 
@@ -266,10 +274,13 @@ class HatchFinder(nn.Module):
         preserves the caller's autocast settings. Explicit modes return FP32 probabilities.
         drawing_key identifies the drawing and search mask together. hatch_key identifies
         the legend. Each optional key enables feature reuse for its branch.
+        compute_pixel_correlation overrides compute_maps for this call. False keeps
+        the trained correction head active with zero maps. A disabled head stays disabled.
         """
         return inference.infer(self, drawing, mask, hatch, debug_path, confidence,
                                imgsz=imgsz, rect=rect, precision=precision,
-                               drawing_key=drawing_key, hatch_key=hatch_key)
+                               drawing_key=drawing_key, hatch_key=hatch_key,
+                               compute_pixel_correlation=compute_pixel_correlation)
 
     @staticmethod
     def _save_inference_debug(

@@ -121,7 +121,11 @@ and active inference precision. An omitted key runs that encoder on every call.
 
 Each model retains features for its most recent keyed tile and up to 16 keyed
 legends on the inference device. Legend entries are evicted in least-recently-used
-order. Matching and pixel correlation still run for each pair.
+order. Matching runs for each pair. With `model.pixel_correlation.enabled: true`,
+the correction head uses similarity maps by default. Set `compute_maps: false`
+in that block to supply zero maps and keep the decoder logits. Pass
+`compute_pixel_correlation=False` or `True` to `infer()` to override this setting
+for one call. A disabled correction head stays disabled.
 Call `model.clear_inference_cache()` to release the features, or after editing
 weights in place. Loading a state dict, entering training mode or moving the
 model to another device or dtype clears both caches automatically.

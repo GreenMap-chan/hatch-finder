@@ -78,7 +78,7 @@ class Train:
         if config.output.directory is None:
             raise ValueError("output_path must be specified for training")
 
-        if config.model.pixel_correlation.enabled and config.training.batch_size != 1:
+        if config.model.pixel_correlation.uses_maps and config.training.batch_size != 1:
             raise ValueError("Pixel correlation requires batch_size=1; use gradient accumulation")
         self.config = config
         self.start_epoch = 0
@@ -246,6 +246,9 @@ class Train:
             )
             weights_model_config = model_config_from_pt_data(weights)
             if weights_model_config is not None:
+                pixel = config.model.pixel_correlation
+                if "compute_maps" in pixel.model_fields_set:
+                    weights_model_config.pixel_correlation.compute_maps = pixel.compute_maps
                 for index, stage in enumerate(config.model.levels):
                     for branch in ("drawing", "hatch"):
                         block = getattr(stage, branch).transformer

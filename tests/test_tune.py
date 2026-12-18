@@ -443,6 +443,45 @@ class TuneTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"{path}: .*{message}"):
                     self.setup_search()
 
+    def test_pixel_maps_only_tuned_with_active_head_and_required_for_batch_limit(self):
+        switch = "model.pixel_correlation.enabled"
+        maps = "model.pixel_correlation.compute_maps"
+        self.spec["parameters"] = [{"paths": [p], "values": [False, True]} for p in (maps, switch)]
+        _, space = self.setup_search()
+        self.assertEqual(space.project({switch: False, maps: True}), {switch: False})
+        self.assertEqual(space.project({switch: True}), {switch: True, maps: True})
+
+        base_path = self.root / "base.yaml"
+        base = load_config(base_path)
+        base.model.pixel_correlation.enabled = True
+        weights = self.root / "weights.pt"
+        HatchFinder(base).save_weights(weights)
+        base.training.load_model_path = weights
+        base.training.batch_size = 2
+        base_path.write_text(yaml.safe_dump(base.model_dump(mode="json")))
+        self.spec["parameters"] = [{"paths": [maps], "values": [False, True]}]
+        _, space = self.setup_search()
+        pixel = space.config({maps: False}).model.pixel_correlation
+        self.assertTrue(pixel.enabled)
+        self.assertFalse(pixel.compute_maps)
+        with self.assertRaisesRegex(ValueError, "batch_size=1"):
+            space.config({maps: True})
+
+    def test_legacy_pixel_section_trials_and_study_can_resume(self):
+        path = "model.pixel_correlation"
+        self.spec["parameters"] = [{"paths": [path], "values": [{"enabled": False}, {"enabled": True}]}]
+        search, space = self.setup_search()
+        signature = _signature(search.settings, space)
+        current = search.settings.parameters[0].values[1]
+        old = {k: v for k, v in current.items() if k != "compute_maps"}
+        self.assertEqual(search._encoded({path: old}), {path: 1})
+        self.assertEqual(space.key({path: old}), space.key({path: current}))
+        self.assertNotEqual(space.key({path: old}), space.key({path: {**old, "compute_maps": False}}))
+        del space.legacy_base["pixel_correlation"]["compute_maps"]
+        for value in search.settings.parameters[0].values:
+            del value["compute_maps"]
+        self.assertEqual(signature, _signature(search.settings, space))
+
     def test_pixel_switch_collapses_off_trials_for_every_algorithm(self):
         switch = "model.pixel_correlation.enabled"
         width = "model.pixel_correlation.hidden_channels"

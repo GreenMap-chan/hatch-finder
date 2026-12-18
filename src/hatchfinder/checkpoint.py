@@ -101,15 +101,16 @@ def load_model(model, path: Path):
     data = torch.load(path, map_location=model.device, weights_only=True)
     saved_model = model_config_from_pt_data(data)
     if saved_model is not None:
-        # Dropout can change for fine-tuning without changing the saved weights.
-        exclude_dropout = {
+        # These options can change for fine-tuning without changing the saved weights.
+        runtime_options = {
+            "pixel_correlation": {"compute_maps"},
             "levels": {"__all__": {
                 "drawing": {"transformer": {"dropout"}}, "hatch": {"transformer": {"dropout"}},
                 "matching": {"cross_attention": {"dropout"}},
             }},
         }
-        if saved_model.architecture_dict(exclude=exclude_dropout) != model.config.model.architecture_dict(
-            exclude=exclude_dropout
+        if saved_model.architecture_dict(exclude=runtime_options) != model.config.model.architecture_dict(
+            exclude=runtime_options
         ):
             raise ValueError("Weights model configuration does not match the current model")
     model.load_state_dict(model._get_model_state_dict(data))

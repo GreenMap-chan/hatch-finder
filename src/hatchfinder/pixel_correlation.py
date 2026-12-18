@@ -67,6 +67,7 @@ class PixelCorrelation(nn.Module):
     def __init__(self, settings: PixelCorrelationSettings):
         super().__init__()
         self.downsample = settings.downsample
+        self.settings = settings
         self.head = nn.Sequential(
             nn.Conv2d(3, settings.hidden_channels, 3, padding=1),
             nn.GELU(),
@@ -128,8 +129,15 @@ class PixelCorrelation(nn.Module):
                 regions.append(_rectangular_max_pool2d(padded_score, (height, width)))
             return torch.stack(scores).amax(0), torch.stack(regions).amax(0)
 
-    def forward(self, drawing, hatch, logits):
-        centers, regions = self.correlation_maps(drawing, hatch)
+    def forward(self, drawing, hatch, logits, *, compute_maps: bool | None = None):
+        if compute_maps is None:
+            compute_maps = self.settings.compute_maps
+        if compute_maps:
+            centers, regions = self.correlation_maps(drawing, hatch)
+        else:
+            # Keep the trained three-channel head and the same grid as avg_pool2d.
+            height, width = (max(1, n // self.downsample) for n in drawing.shape[-2:])
+            centers = regions = logits.new_zeros((logits.shape[0], 1, height, width))
         base = F.interpolate(logits, size=centers.shape[-2:], mode="bilinear", align_corners=False)
         inputs = torch.cat((centers.to(logits.dtype), regions.to(logits.dtype), base), dim=1)
         correction = self.head(inputs)

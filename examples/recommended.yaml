@@ -69,6 +69,7 @@ model:
   matcher_channels: [256, 128]
   pixel_correlation:
     enabled: true
+    compute_maps: true
     hidden_channels: 32
     downsample: 2
   group_norm_groups_drawings: 8
