@@ -1,6 +1,6 @@
 # hatch-finder
 
-`hatchfinder` is an experimental PyTorch library for locating a supplied hatch
+`hatchfinder` is a PyTorch library for locating a supplied hatch
 pattern inside a masked region of a drawing. The model produces a probability
 heatmap with the same spatial dimensions as the drawing.
 

@@ -1,5 +1,9 @@
 """Switches in the training config that bypass a tunable branch."""
+from collections.abc import Callable
+from dataclasses import dataclass
 from operator import truth
+
+from ..config import ImageAugmentationOverrides
 
 
 PIXEL = ("model", "pixel_correlation")
@@ -17,6 +21,82 @@ SHARED_MATCHER_CHANNELS = ("model", "matcher_channels")
 HAS_SHARED_MATCHER = ("model", "_has_shared_matcher")
 HAS_ATTENTION = ("model", "_has_cross_attention")
 OPTIONAL_BLOCKS = {("drawing", "transformer"), ("hatch", "transformer"), ("matching", "cross_attention")}
+_IMAGES = ("drawing", "hatch")
+_TRANSFORMS = {
+    p: tuple(k for k in ImageAugmentationOverrides.model_fields if k.startswith(p.removesuffix("probability")))
+    for p in ImageAugmentationOverrides.model_fields if p.endswith("_probability")
+}
+_PROBABILITY = {field: p for p, fields in _TRANSFORMS.items() for field in fields}
+
+
+@dataclass(frozen=True)
+class Guard:
+    """Read the same controllers when sorting axes and when evaluating a trial."""
+    controls: tuple[tuple, ...]
+    test: Callable
+
+    def active(self, read):
+        return self.test(*(read(key) for key in self.controls))
+
+
+def _applied(shared, local):
+    return (shared if local is None else local) > 0
+
+
+def _inherited(drawing_enabled, drawing_value, hatch_enabled, hatch_value):
+    return (drawing_enabled is not False and drawing_value is None
+            or hatch_enabled is not False and hatch_value is None)
+
+
+def _shared_transform_used(drawing_enabled, drawing_value, hatch_enabled, hatch_value,
+                           shared_probability, drawing_probability, hatch_probability):
+    return (drawing_enabled is not False and drawing_value is None and _applied(shared_probability, drawing_probability)
+            or hatch_enabled is not False and hatch_value is None and _applied(shared_probability, hatch_probability))
+
+
+def _augmentation_guards(path):
+    field = path[-1]
+    probability = _PROBABILITY.get(field)
+    if probability is None:
+        return
+    shared = ("augmentation", probability)
+    if len(path) == 3:
+        # A local probability can turn the transform back on, even if the global one is zero.
+        if field != probability:
+            yield Guard((shared, (*path[:-1], probability)), _applied)
+        return
+    # A branch can override just one field and inherit the rest of the transform.
+    inputs = tuple(("augmentation", branch, key) for branch in _IMAGES for key in ("enabled", field))
+    if field == probability:
+        yield Guard(inputs, _inherited)
+    else:
+        probabilities = (shared, ("augmentation", "drawing", probability), ("augmentation", "hatch", probability))
+        yield Guard(inputs + probabilities, _shared_transform_used)
+
+
+def augmentation_key(config):
+    """Compare actual random draws, including their order and which images share them."""
+    if not config["enabled"]:
+        return None
+    draws = {}
+    for probability, fields in _TRANSFORMS.items():
+        shared, independent = [], []
+        for branch in _IMAGES:
+            local = config.get(branch) or {}
+            if local.get("enabled") is False or not _applied(config[probability], local.get(probability)):
+                continue
+            overrides = {k: local[k] for k in fields if local.get(k) is not None}
+            if overrides:
+                independent.append(((branch,), tuple(overrides.get(k, config[k]) for k in fields)))
+            else:
+                shared.append(branch)
+        # TrainingAugmentation samples the shared group first. Equal values on
+        # two independent branches still produce two draws.
+        if shared:
+            independent.insert(0, (tuple(shared), tuple(config[k] for k in fields)))
+        if independent:
+            draws[probability] = independent
+    return (config["seed"], config["max_retries"], draws) if draws else None
 
 
 def is_matching_switch(path):
@@ -39,6 +119,13 @@ def effective_value(path, value):
 
 
 def conditions(path, *, legacy=False):
+    for control, test in _switches(path, legacy):
+        yield Guard((control,), test)
+    if path[0] == "augmentation":
+        yield from _augmentation_guards(path)
+
+
+def _switches(path, legacy):
     """Yield the controller and its active-value test for this config path."""
     for branch in SWITCHED:
         switch = branch + ("enabled",)

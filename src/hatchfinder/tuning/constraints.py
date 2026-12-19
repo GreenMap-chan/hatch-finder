@@ -259,6 +259,11 @@ class ArchitectureConstraints:
             elif locked is not None and any(n in locked for n in active):
                 # Coordinate search can start from a control outside the declared domain.
                 choices, causes = [next(locked[n] for n in active if n in locked)], set()
+            elif (p.range is not None and key not in self.names and p is not required
+                  and any(space.parts[n][0] == "augmentation" for n in active)):
+                # When probing a dependent augmentation range, every numeric override
+                # shadows its parent. Try a positive probability if one is reachable.
+                choices, causes = [p.range.max if p.size is None else p.at(p.size - 1)], set()
             elif p.size is None:
                 # Geometry is integer-valued. A continuous linked/control field
                 # only needs a representative to establish reachability.

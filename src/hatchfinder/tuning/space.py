@@ -19,7 +19,7 @@ from ..hatch_finder import HatchFinder
 from ..train import Train, UNSET
 from .conditions import (
     ATTENTION, DEPTH, HAS_ATTENTION, HAS_SHARED_MATCHER, INHERITED_SWITCHES, LEVEL_LISTS, SHARED_MATCHER_CHANNELS, STAGES,
-    TRANSFORMERS, conditions, effective_value, is_branch, is_matcher_widths, is_matching_switch,
+    TRANSFORMERS, augmentation_key, conditions, effective_value, is_branch, is_matcher_widths, is_matching_switch,
 )
 from .constraints import ArchitectureConstraints
 
@@ -29,7 +29,7 @@ def value_key(value) -> str:
     def normalize(item):
         if isinstance(item, float) and item.is_integer():
             return int(item)
-        if isinstance(item, list):
+        if isinstance(item, (list, tuple)):
             return [normalize(v) for v in item]
         if isinstance(item, dict):
             # Old studies and whole pixel_correlation choices implicitly computed both maps.
@@ -492,6 +492,7 @@ class SearchSpace:
             matches = axes[("matching",)].values if ("matching",) in axes else [s.get("matching") for s in stages]
             self._enabled_matchers[i] = _matcher_for_switch(i, _read(self._level_defaults, (i, "matching")), axes, matches)
         self.guards = {path: tuple(conditions(parts, legacy=self.legacy)) for path, parts in self.parts.items()}
+        self.tunes_augmentation = any(parts[0] == "augmentation" for parts in self.parts.values())
         self.sampling_order, self.model_first_order, self.model_prefix_length = self._sampling_orders()
         self.has_section_choices = any(is_branch(parts) for parts in self.parts.values())
         self.baseline = self.project({})
@@ -504,7 +505,7 @@ class SearchSpace:
         owner = {self.parts[path]: i for i, param in enumerate(self.parameters) for path in param.paths}
         dependencies = []
         for i, param in enumerate(self.parameters):
-            controls = [control for path in param.paths for control, _ in self.guards[path]]
+            controls = [key for path in param.paths for guard in self.guards[path] for key in guard.controls]
             if HAS_ATTENTION in controls:
                 controls.extend((*STAGES, i, "matching", field) for i in range(self.max_depth)
                                 for field in ("cross_attention", "dim", "enabled"))
@@ -633,9 +634,10 @@ class SearchSpace:
         return _read(self.base, parts)
 
     def active_paths(self, parameter, point):
-        return [path for path in parameter.paths if all(
-            test(self._value(control, point)) for control, test in self.guards[path]
-        )]
+        def read(control):
+            return self._value(control, point)
+
+        return [path for path in parameter.paths if all(g.active(read) for g in self.guards[path])]
 
     def project(self, point, *, in_domain=False):
         """Return the active trial settings, filling children of a newly enabled branch."""
@@ -681,15 +683,20 @@ class SearchSpace:
 
     def key(self, point, *, model_only=False):
         active = self.project(point)
+        resolve_augmentation = self.tunes_augmentation and not model_only
         signature = {path: effective_value(self.parts[path], value) for path, value in active.items()
-                     if not model_only or self.parts[path][0] == "model"}
+                     if self.parts[path][0] != "augmentation" and (not model_only or self.parts[path][0] == "model")}
         sections = [path for path in signature if is_branch(self.parts[path])]
         resolve_shared = self.tunes_shared_channels and not self.legacy
-        if not sections and not resolve_shared:
+        if not sections and not resolve_shared and not resolve_augmentation:
             return value_key(signature)
         # Two section alternatives may differ only inside a disabled branch or in
         # a field overwritten by a separate axis. Compare their effective settings.
         data = self._config_data(active)
+        if resolve_augmentation:
+            signature["augmentation"] = augmentation_key(data["augmentation"])
+            if not sections and not resolve_shared:
+                return value_key(signature)
         dense_widths = {}
         for i, stage in enumerate(data["model"].get("levels", ())):
             match = stage.get("matching")
@@ -711,7 +718,7 @@ class SearchSpace:
         def effective(parts, value):
             if isinstance(value, dict):
                 return {k: effective((*parts, k), v) for k, v in value.items()
-                        if all(test(controller(control)) for control, test in conditions((*parts, k), legacy=self.legacy))}
+                        if all(g.active(controller) for g in conditions((*parts, k), legacy=self.legacy))}
             if isinstance(value, list):
                 return [effective((*parts, i), v) for i, v in enumerate(value)]
             return effective_value(parts, value)
