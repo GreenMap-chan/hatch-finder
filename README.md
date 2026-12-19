@@ -351,7 +351,7 @@ from pretrained weights, use `training.load_new_model_config: true`.
 |---|---|
 | `coordinate` | Tests one parameter at a time in YAML order. Free devices share the current sweep. Once all its candidates finish, an improvement greater than `coordinate.min_delta` restarts the search at the first parameter. A full pass without improvement ends the study. |
 | `random` | Samples unique combinations until the budget or search space is exhausted. |
-| `evolution` | Starts with random samples. After `evolution.population_size` successful in-domain trials, selects parents from the best configurations and mutates parameters with `evolution.mutation_probability`. At least one mutable parameter is selected. |
+| `evolution` | Starts with random samples. After `evolution.population_size` successful in-domain trials, combines two distinct parents from the best results using BLX-α crossover and mutation. |
 | `tpe` | Starts with random samples, then uses Optuna TPE once `tpe.startup_trials` in-domain results are available. Running trials are taken into account when allocating another GPU. |
 
 Every entry in `parameters` sets the same value at all its `paths`. Use separate
@@ -364,7 +364,27 @@ with `values: [[256, 64], [256, 128]]`. Each entry takes one of these domains.
   `min + k * step <= max`. For integer parameters use an integer step.
 - `range: {min: 0.0001, max: 0.001, scale: log}` supplies a continuous range
   for random, evolutionary and TPE searches. The default scale is `linear`.
-  Evolution mutates near the parent's value in the selected scale.
+
+Evolution gives each parent a weight of one plus the number of worse results
+in the pool. For each active numeric parameter, the tuner draws uniformly
+between the parents' values, extending each end by `crossover_alpha` times
+their separation within the search bounds. A child can inherit a setting from
+just one parent. When neither parent used it, the tuner samples its domain.
+
+`mutation_probability` applies to each mutable inherited parameter. A positive
+rate selects at least one when available. Set it to zero for crossover alone.
+By default, 20% of numeric mutations draw from the full domain
+(`random_mutation_probability`). The rest add Gaussian noise in linear or log
+space. Its standard deviation falls linearly from `mutation_sigma_start` to
+`mutation_sigma_end` as a fraction of the domain width over
+`mutation_decay_trials` successful in-domain trials after the initial pool.
+Interrupted searches resume this schedule using the saved history.
+
+Numeric lists use the actual distances between choices. The tuner snaps results
+to the grid or nearest list value, choosing a different value for a mutation
+when possible. Boolean, string, mixed and structured choices are inherited or
+replaced as whole alternatives. If crossover and mutation repeatedly produce
+duplicates or blocked models, the tuner looks for an unseen random combination.
 
 For an integer field, `range: {min: 3, max: 7}` uses a step of one. All four
 algorithms filter the grid by the active architecture. For example, that range

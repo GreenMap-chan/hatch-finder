@@ -182,6 +182,26 @@ class TpeOptions(StrictModel):
 class EvolutionOptions(StrictModel):
     population_size: int = Field(default=6, ge=2)
     mutation_probability: float = Field(default=0.3, ge=0, le=1)
+    crossover_alpha: float = Field(default=0.2, ge=0, allow_inf_nan=False)
+    mutation_sigma_start: float = Field(default=0.2, gt=0, allow_inf_nan=False)
+    mutation_sigma_end: float = Field(default=0.1, gt=0, allow_inf_nan=False)
+    mutation_decay_trials: int = Field(default=300, ge=1)
+    random_mutation_probability: float = Field(default=0.2, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def check_decay(self):
+        if self.mutation_sigma_end > self.mutation_sigma_start:
+            raise ValueError("mutation_sigma_end must not exceed mutation_sigma_start")
+        return self
+
+    def sigma(self, completed: int) -> float:
+        """Decay after the initial population, independently of the trial budget."""
+        elapsed = max(0, completed - self.population_size)
+        if elapsed >= self.mutation_decay_trials:
+            return self.mutation_sigma_end
+        return self.mutation_sigma_start + (self.mutation_sigma_end - self.mutation_sigma_start) * (
+            elapsed / self.mutation_decay_trials
+        )
 
 
 class CoordinateOptions(StrictModel):

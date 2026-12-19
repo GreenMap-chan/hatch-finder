@@ -33,6 +33,15 @@ def _devices(requested):
 
 def _signature(settings, space):
     immutable = settings.model_dump(mode="json", include={"algorithm", "parameters", "seed", settings.algorithm})
+    if settings.algorithm == "evolution":
+        # Older studies recorded only these two options. Keep their signatures
+        # when the added crossover and mutation settings use the defaults.
+        options = settings.evolution
+        immutable["evolution"] = {
+            "population_size": options.population_size,
+            "mutation_probability": options.mutation_probability,
+            **options.model_dump(mode="json", exclude_defaults=True),
+        }
     if settings.max_model_parameters is not None:
         immutable["max_model_parameters"] = settings.max_model_parameters
     if settings.matching_initial_gates is not None:

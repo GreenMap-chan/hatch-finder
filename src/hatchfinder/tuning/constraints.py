@@ -1,5 +1,6 @@
 """Filter architecture choices against the same integer constraints as the model."""
 import warnings
+from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
 from math import gcd, isqrt, lcm
@@ -231,7 +232,8 @@ class ArchitectureConstraints:
             labels.append(label)
         return f"{', '.join(labels)}: {rule.description}"
 
-    def solve(self, *, preferred=None, required=None, locked=None, exclude=None, rng=None, accept=None):
+    def solve(self, *, preferred=None, required=None, locked=None, exclude=None, rng=None, accept=None,
+              nearest=False):
         """Find a witness. On failure jump back only to axes that can change the failed rule."""
         space = self.space
         involved = self.names
@@ -271,6 +273,10 @@ class ArchitectureConstraints:
             else:
                 indices, causes = self._indices(p, active, read, self.buckets.get(key, ()))
                 first = p.index(wanted) if preferred is not None or rng is None else None
+                if nearest and indices and first is not None and first not in indices:
+                    # Preserve locality after e.g. GroupNorm filters a channel grid.
+                    pos = bisect_left(indices, first)
+                    first = min(indices[max(0, pos - 1):pos + 1], key=lambda i: abs(i - first))
                 start = rng.randrange(len(indices)) if rng is not None and indices else 0
 
                 def values():
@@ -307,7 +313,7 @@ class ArchitectureConstraints:
         indices, _ = self._indices(parameter, active, lambda path: self.space._value(path, current), self.related[key])
         return indices
 
-    def proposal(self, point, *, incumbent=None, parameter=None, rng=None):
+    def proposal(self, point, *, incumbent=None, parameter=None, rng=None, nearest=False):
         """Keep valid proposals intact. Prefer their choices when another axis needs to move."""
         if self.accepts(point):
             return point
@@ -318,7 +324,7 @@ class ArchitectureConstraints:
             if not (self.geometry_paths.intersection(point) - incumbent.keys()):
                 return None
             locked = {n: v for n, v in point.items() if n in incumbent or n in parameter.paths}
-        geometry = self.solve(preferred=point, locked=locked, rng=rng)
+        geometry = self.solve(preferred=point, locked=locked, rng=rng, nearest=nearest)
         if geometry is None:
             return None
         rest = {n: v for n, v in point.items() if n not in self.geometry_paths}

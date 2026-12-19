@@ -40,7 +40,12 @@ tune:
   coordinate:
     min_delta: 0.0
   evolution:
-    population_size: 6
-    mutation_probability: 0.3
+    population_size: 6                # Number of successful in-domain trials to keep as parents.
+    crossover_alpha: 0.2             # Extend the interval between parents by 20% at each end.
+    mutation_probability: 0.3        # Per active parameter. Zero allows crossover alone.
+    random_mutation_probability: 0.2 # Fraction of numeric mutations sampled across the full domain.
+    mutation_sigma_start: 0.2        # Local standard deviation as a fraction of the domain width.
+    mutation_sigma_end: 0.1
+    mutation_decay_trials: 300       # Successful in-domain trials after the initial population.
   tpe:
     startup_trials: 6

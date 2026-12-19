@@ -6,6 +6,7 @@ from typing import Literal
 
 import optuna
 
+from .evolution import offspring, sample
 from .space import Parameter, SearchSpace, TuneSettings
 
 
@@ -43,27 +44,6 @@ class Trial:
 
 def _update(point: dict, parameter: Parameter, value) -> dict:
     return {**point, **dict.fromkeys(parameter.paths, value)}
-
-
-def _sample(parameter, rng, parent=None):
-    size = parameter.size
-    if size is not None:
-        old = parameter.index(parent) if parent is not None else None
-        if old is not None and size > 1:
-            i = rng.randrange(size - 1)
-            return parameter.at(i + (i >= old))
-        return parameter.at(rng.randrange(size))
-    r = parameter.range
-    low, high = r.min, r.max
-    logarithmic = r.scale == "log"
-    if logarithmic:
-        low, high = math.log(low), math.log(high)
-    if parent is None:
-        value = rng.uniform(low, high)
-    else:
-        center = math.log(parent) if logarithmic else parent
-        value = min(high, max(low, rng.gauss(center, (high - low) / 5)))
-    return min(r.max, max(r.min, math.exp(value) if logarithmic else value))
 
 
 class Search:
@@ -136,28 +116,31 @@ class Search:
             if candidate is not None:
                 return candidate
         if self.settings.algorithm == "evolution":
-            population = [t for t in seen.values() if t.status == "completed" and self._encoded(t.params) is not None]
-            count = self.settings.evolution.population_size
-            if len(population) >= count:
-                population = sorted(population, key=lambda t: t.best_valid_loss)[:count]
-                for _ in range(32):
-                    parents = rng.sample(population, min(2, len(population)))
-                    point = self.space.project(min(parents, key=lambda t: t.best_valid_loss).params)
-                    mutable = [p for p in self.space.sampling_order if p.size != 1 and self.space.active_paths(p, point)]
-                    if not mutable:
-                        continue
-                    changes = {p.paths[0] for p in mutable if rng.random() < self.settings.evolution.mutation_probability}
-                    if not changes:
-                        changes.add(rng.choice(mutable).paths[0])
-                    for p in self.space.sampling_order:
-                        active = self.space.active_paths(p, point)
-                        inherited = next((path for path in active if path in point), None)
-                        if active and (p.paths[0] in changes or inherited is None):
-                            point = _update(point, p, _sample(p, rng, point.get(inherited)))
-                    point = self.space.constraints.proposal(self.space.project(point), rng=rng)
-                    if point is not None and model_allowed(point) and self.space.key(point) not in seen:
-                        return point
+            candidate = self._evolution(seen, rng, model_allowed)
+            if candidate is not None:
+                return candidate
         return self._random_unseen(seen, rng, blocked_models)
+
+    def _evolution(self, seen, rng, model_allowed):
+        options = self.settings.evolution
+        population = []
+        for trial in seen.values():
+            loss = trial.best_valid_loss
+            if trial.status == "completed" and loss is not None and math.isfinite(loss):
+                encoded = self._encoded(trial.params)
+                if encoded is not None:
+                    population.append((loss, encoded))
+        if len(population) < options.population_size:
+            return None
+        sigma = options.sigma(len(population))
+        population.sort(key=lambda pair: pair[0])
+        parents = population[:options.population_size]
+        for _ in range(32):
+            point = offspring(self.space, parents, options, sigma, rng)
+            point = self.space.constraints.proposal(point, rng=rng, nearest=True)
+            if point is not None and model_allowed(point) and self.space.key(point) not in seen:
+                return point
+        return None
 
     def _coordinate(self, incumbent, seen, model_allowed):
         axis = 0
@@ -254,7 +237,7 @@ class Search:
             if anchors and p.paths[0] in anchors and (all_axes or any(self.space.parts[path][0] == "model" for path in active)):
                 choices = anchors[p.paths[0]]
             elif p.size is None:
-                choices = (_sample(p, rng) for _ in range(128))
+                choices = (sample(p, rng) for _ in range(128))
             else:
                 size = p.size
                 start = rng.randrange(size)
