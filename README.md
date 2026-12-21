@@ -4,9 +4,6 @@
 pattern inside a masked region of a drawing. The model produces a probability
 heatmap with the same spatial dimensions as the drawing.
 
-The project is currently in alpha. Its API, model format, and configuration may
-change between releases.
-
 ## Installation
 
 Install the package from PyPI:
@@ -45,11 +42,17 @@ yet been verified.
 
 ## Pretrained weights
 
-Pretrained weights are available in the
-[`GreenMap/hatch-finder-3.5m`](https://huggingface.co/GreenMap/hatch-finder-3.5m)
-[`GreenMap/hatch-finder-11m`](https://huggingface.co/GreenMap/hatch-finder-11m)
-model repository on Hugging Face. After downloading the `.pt` model file, pass
-its local path to `HatchFinder` through `load_model_path`, as shown below.
+For fine-tuning on your own drawings, we recommend **HatchFinder 17M Base v1.0**.
+It was pretrained on synthetic drawings using 896 × 896 tiles.
+
+| Model on Hugging Face | Parameters | Download weights |
+| --- | ---: | --- |
+| [HatchFinder 17M Base v1.0](https://huggingface.co/GreenMap/hatch-finder-base) | 17.36M | [`hatchfinder-17m-base-v1.0.pt`](https://huggingface.co/GreenMap/hatch-finder-base/resolve/main/hatchfinder-17m-base-v1.0.pt) |
+| [HatchFinder 23M](https://huggingface.co/GreenMap/hatch-finder-23m) | 23.33M | [`hatch-finder.pt`](https://huggingface.co/GreenMap/hatch-finder-23m/resolve/main/hatch-finder.pt) |
+
+Save `hatchfinder-17m-base-v1.0.pt` in your working directory for the examples
+below. The [model card](https://huggingface.co/GreenMap/hatch-finder-base#inference)
+also includes a runnable example with a sample drawing, search mask, and hatch.
 
 ## Inference
 
@@ -62,7 +65,7 @@ from pathlib import Path
 from hatchfinder import HatchFinder
 
 model = HatchFinder(
-    load_model_path=Path("model.pt"),
+    load_model_path=Path("hatchfinder-17m-base-v1.0.pt"),
     device="auto",
 )
 
@@ -70,6 +73,8 @@ heatmap = model.infer(
     drawing=Path("drawing.png"),
     mask=Path("search_mask.png"),
     hatch=Path("hatch.png"),
+    imgsz=896,
+    rect=False,
     debug_path=Path("debug"),
     confidence=0.5,
 )
@@ -198,15 +203,16 @@ detailed map. Omitting `window_size` keeps global attention in every block.
 
 ## Training
 
-For training on your own dataset, use
-[`examples/recommended.yaml`](examples/recommended.yaml) as a recommended
-starting point. It includes three encoder levels, pixel correlation, lightweight
-full-resolution matching, and multiscale spatial matching on levels 1 and 2.
+[`examples/recommended.yaml`](examples/recommended.yaml) is the fine-tuning
+preset for [HatchFinder 17M Base v1.0](https://huggingface.co/GreenMap/hatch-finder-base).
+It uses pixel correlation, skips matching at level 0, and uses a lightweight
+matcher at level 1 and a dense matcher at level 2. Both encoders stay frozen
+for the first two epochs.
 
-The preset leaves dataset and output paths unset. Pass your own paths to
-`Train`, or set `data.dataset` and `output.directory` in a local copy of the
-YAML file. Paths passed directly to `Train` are relative to the current working
-directory.
+The [`config.yaml` on Hugging Face](https://huggingface.co/GreenMap/hatch-finder-base/resolve/main/config.yaml)
+uses the same settings and expects the weights next to the YAML file.
+The example below passes the weights, dataset, and output paths directly to
+`Train`, which resolves them relative to the current working directory.
 
 ```python
 from pathlib import Path
@@ -217,14 +223,16 @@ if __name__ == "__main__":
     config = load_config(Path("examples/recommended.yaml"))
     Train(
         config,
+        load_model_path=Path("hatchfinder-17m-base-v1.0.pt"),
         dataset_path=Path("dataset"),
         output_path=Path("runs/training"),
     ).train()
 ```
 
-For the bundled sample dataset, use `examples/full_config.yaml`:
+To train from scratch, omit `load_model_path` and pass `freeze_epochs={}`
+to `Train` so both encoders learn from the first batch.
 
-Load a YAML configuration and start training:
+For the bundled sample dataset, use `examples/full_config.yaml`.
 
 ```python
 from pathlib import Path

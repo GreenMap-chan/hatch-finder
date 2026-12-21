@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hatchfinder"
-version = "0.4.0"
+version = "1.0.0"
 description = "Conditional heatmap model for finding hatch patterns in drawings"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,7 +20,7 @@ keywords = [
     "pytorch",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
@@ -44,6 +44,7 @@ dependencies = [
 Homepage = "https://github.com/GreenMap-chan/hatch-finder"
 Repository = "https://github.com/GreenMap-chan/hatch-finder"
 Issues = "https://github.com/GreenMap-chan/hatch-finder/issues"
+"Pretrained Models" = "https://huggingface.co/GreenMap/hatch-finder-base"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
