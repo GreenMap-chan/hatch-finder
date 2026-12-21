@@ -454,7 +454,6 @@ features for deeper stages even if matching is disabled.
 - Set `matching.enabled: false` to keep a matcher's widths, gate, and attention
   settings for later use. The short form `matching: {enabled: false}` also
   works. Supply positive `dim` and `feature_dim` when enabling it.
-  Older configurations with `matching.dim: 0` also load.
 - `matching.initial_gate` defaults to `0.01`. The bundled presets use `1.0`
   on the deepest level.
 
@@ -549,7 +548,7 @@ sets the new depth. Each existing position inherits its omitted fields, so
 `levels: [{}, {}, {hatch: {channels: 192}}]` changes just the third level
 of a three-level source. Append a complete entry to grow the model, shorten
 the list to remove trailing stages, or set a block to `null` to remove it.
-Earlier YAML files and weights with parallel per-level lists still load.
+Model configurations and saved weights must use the `model.levels` layout.
 Training, data, runtime and output settings come from the current configuration.
 
 Compatible layers retain their trained weights. New or incompatible layers keep
@@ -729,7 +728,7 @@ yet been verified.
 Licensed under the Apache License 2.0. See
 [`LICENSE`](https://github.com/GreenMap-chan/hatch-finder/blob/main/LICENSE).
 
-[smoke-config]: https://github.com/GreenMap-chan/hatch-finder/blob/230355756515ea2cb199f1af721579b9f7b60e7b/examples/smoke_test.yaml
-[full-config]: https://github.com/GreenMap-chan/hatch-finder/blob/230355756515ea2cb199f1af721579b9f7b60e7b/examples/full_config.yaml
-[recommended-config]: https://github.com/GreenMap-chan/hatch-finder/blob/230355756515ea2cb199f1af721579b9f7b60e7b/examples/recommended.yaml
-[tune-config]: https://github.com/GreenMap-chan/hatch-finder/blob/230355756515ea2cb199f1af721579b9f7b60e7b/examples/tune.yaml
+[smoke-config]: https://github.com/GreenMap-chan/hatch-finder/blob/main/examples/smoke_test.yaml
+[full-config]: https://github.com/GreenMap-chan/hatch-finder/blob/main/examples/full_config.yaml
+[recommended-config]: https://github.com/GreenMap-chan/hatch-finder/blob/main/examples/recommended.yaml
+[tune-config]: https://github.com/GreenMap-chan/hatch-finder/blob/main/examples/tune.yaml

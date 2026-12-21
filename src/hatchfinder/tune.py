@@ -33,15 +33,6 @@ def _devices(requested):
 
 def _signature(settings, space):
     immutable = settings.model_dump(mode="json", include={"algorithm", "parameters", "seed", settings.algorithm})
-    if settings.algorithm == "evolution":
-        # Older studies recorded only these two options. Keep their signatures
-        # when the added crossover and mutation settings use the defaults.
-        options = settings.evolution
-        immutable["evolution"] = {
-            "population_size": options.population_size,
-            "mutation_probability": options.mutation_probability,
-            **options.model_dump(mode="json", exclude_defaults=True),
-        }
     if settings.max_model_parameters is not None:
         immutable["max_model_parameters"] = settings.max_model_parameters
     if settings.matching_initial_gates is not None:
@@ -56,13 +47,7 @@ def _signature(settings, space):
     for path in inputs:
         with path.open("rb") as stream:
             digests.append(hashlib.file_digest(stream, "sha256").hexdigest())
-    # Hash equivalent architectures identically across the YAML layout migration.
-    # A disabled matcher can be re-enabled by a trial. Its saved widths and
-    # attention settings have no representation in the legacy parallel arrays.
-    model = space.base["model"]
-    dormant = any((s.get("matching") or {}).get("enabled") is False for s in model.get("levels", ()))
-    fingerprint_base = {**space.base, "model": model if dormant else space.legacy_base}
-    return hashlib.sha256(value_key([immutable, fingerprint_base, digests]).encode()).hexdigest()
+    return hashlib.sha256(value_key([immutable, space.base, digests]).encode()).hexdigest()
 
 
 def _trial_dir(root: Path, trial: Trial) -> Path:
@@ -158,7 +143,7 @@ def _recover_reservations(root, space, trials):
                 pending.append(trial)
     if not pending:
         return
-    # A legacy study can have multiple reservations for the same disabled branch.
+    # Resolve duplicate reservations before assigning devices.
     # Keep terminal worker results, including OOM, before resuming a checkpoint.
     reserved = {space.key(t.params): t.number for t in trials if t.status == "failed" and t.counts_as_attempt}
     reserved.update({space.key(t.params): t.number for t in trials if t.status == "completed"})

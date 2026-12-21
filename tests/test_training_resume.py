@@ -9,7 +9,7 @@ import torch
 from PIL import Image
 
 from hatchfinder import Config, HatchFinder, Train, load_config
-from hatchfinder.config import DataSettings, ModelSettings, TransformerSettings, config_from_pt_data
+from hatchfinder.config import DataSettings, ModelSettings
 from hatchfinder.train import UNSET
 
 
@@ -22,24 +22,34 @@ class FineTuningDropoutTests(unittest.TestCase):
             Path(__file__).resolve().parents[1] / "examples" / "smoke_test.yaml"
         )
         self.config.output.directory = self.root / "run"
-        self.config.model.transformers = [
-            TransformerSettings(level=0, dropout=0.3),
-            TransformerSettings(level=2, dropout=0.4),
-        ]
-        self.config.model.hatch_transformers = [TransformerSettings(level=2, dropout=0.5)]
+        self.config.model.levels[0].drawing.transformer = {"dropout": 0.3}
+        self.config.model.levels[2].drawing.transformer = {"dropout": 0.4}
+        self.config.model.levels[2].hatch.transformer = {"dropout": 0.5}
         self.source = HatchFinder(self.config)
         self.weights_path = self.root / "model.pt"
         self.source.save_weights(self.weights_path)
         self.config.training.load_model_path = self.weights_path
 
+    def test_fine_tuning_and_resume_each_read_the_source_once(self):
+        with patch.object(torch, "load", wraps=torch.load) as reads:
+            trainer = Train(self.config)
+            self.assertEqual(reads.call_count, 1)
+        checkpoint = self.root / "last.pt"
+        trainer.model.save_checkpoint(trainer.optimizer, trainer.create_scheduler(10, 0), 2, .4, 1, checkpoint)
+        with patch.object(torch, "load", wraps=torch.load) as reads:
+            resumed = Train(checkpoint_path=checkpoint, device="cpu")
+            state = resumed._restore_training(resumed.create_scheduler(10, 0), 10, 0)
+            self.assertEqual(reads.call_count, 1)
+        self.assertEqual(state, (.4, 1))
+        self.assertEqual(resumed.start_epoch, 3)
+        self.assertIsNone(resumed.model.config._pending_weights.snapshot)
+
     def test_explicit_dropout_overrides_by_level_and_loads_weights(self):
-        self.config.model.transformers = [
-            TransformerSettings(level=2, dropout=0.0),
-            TransformerSettings(level=0),
-        ]
-        self.config.model.hatch_transformers = [TransformerSettings(level=2, dropout=0.2)]
+        self.config.model.levels[2].drawing.transformer = {"dropout": 0.0}
+        self.config.model.levels[0].drawing.transformer = {}
+        self.config.model.levels[2].hatch.transformer = {"dropout": 0.2}
         trainer = Train(self.config)
-        self.assertEqual([t.dropout for t in trainer.config.model.transformers], [0.3, 0.0])
+        self.assertEqual([trainer.config.model.levels[i].drawing.transformer.dropout for i in [0, 2]], [0.3, 0.0])
         for encoder, level, expected in (
             (trainer.model.drawing_encoder, "0", 0.3),
             (trainer.model.drawing_encoder, "2", 0.0),
@@ -54,19 +64,20 @@ class FineTuningDropoutTests(unittest.TestCase):
             self.assertTrue(torch.equal(value, trainer.model.state_dict()[name]), name)
         saved_config = load_config(trainer.output_path / "config.yaml")
         self.assertEqual(saved_config.model, trainer.config.model)
-        self.assertEqual(self.config.model.transformers[1].dropout, 0.0)
+        self.assertEqual(self.config.model.levels[2].drawing.transformer.dropout, 0.0)
 
     def test_omitted_dropout_keeps_saved_values(self):
         for omit_lists in (False, True):
             with self.subTest(omit_lists=omit_lists):
-                self.config.model = ModelSettings() if omit_lists else ModelSettings(
-                    transformers=[{"level": 2}], hatch_transformers=[{"level": 2}]
-                )
+                self.config.model = ModelSettings()
+                if not omit_lists:
+                    self.config.model.levels[2].drawing.transformer = {}
+                    self.config.model.levels[2].hatch.transformer = {}
                 trainer = Train(self.config)
                 self.assertEqual(trainer.config.model, self.source.config.model)
 
     def test_unknown_level_with_explicit_dropout_is_rejected(self):
-        self.config.model.transformers = [TransformerSettings(level=1, dropout=0.2)]
+        self.config.model.levels[1].drawing.transformer = {"dropout": 0.2}
         with self.assertRaisesRegex(ValueError, "no transformer at this level"):
             Train(self.config)
 
@@ -78,7 +89,7 @@ class FineTuningDropoutTests(unittest.TestCase):
             "epoch": 0, "best_metric": 0.5, "patience_counter": 0,
         }, checkpoint_path)
         self.config.training.checkpoint_path = checkpoint_path
-        self.config.model.transformers[0].dropout = 0.1
+        self.config.model.levels[0].drawing.transformer.dropout = 0.1
         trainer = Train(self.config)
         self.assertEqual(trainer.config.model, self.source.config.model)
         self.assertEqual(trainer.model.load_checkpoint(None, None, checkpoint_path), (1, 0.5, 0))
@@ -87,7 +98,7 @@ class FineTuningDropoutTests(unittest.TestCase):
             changed_model.load_checkpoint(None, None, checkpoint_path)
 
     def test_weight_loading_still_rejects_other_config_changes(self):
-        self.config.model.transformers[0].downsample = 2
+        self.config.model.levels[0].drawing.transformer.downsample = 2
         changed_model = HatchFinder(self.config)
         with self.assertRaisesRegex(ValueError, "does not match"):
             changed_model.load_model(self.weights_path)
@@ -102,21 +113,25 @@ class TrainingCheckpointTests(unittest.TestCase):
                                       ({"enable_cudnn_sdp": None}, None)):
                 with self.subTest(runtime=runtime):
                     config = Config(runtime=runtime, training={"checkpoint_path": path})
-                    resumed, _ = Train._prepare_config(config, UNSET, UNSET, "cpu", {})
+                    resumed, _, _ = Train._prepare_config(config, UNSET, UNSET, "cpu", {})
                     self.assertIs(resumed.runtime.enable_cudnn_sdp, expected)
                     self.assertEqual(resumed.runtime.device, "cpu")
 
-    def test_legacy_padding_setting_is_ignored_in_yaml_and_checkpoints(self):
+    def test_data_settings_only_expose_active_options(self):
+        self.assertEqual(set(DataSettings.model_fields), {"dataset", "imgsz", "rect", "search_mask_generation"})
+        with self.assertRaises(ValueError):
+            DataSettings(drawing_pad_multiple=64)
+
+    def test_retired_loader_fields_only_ignored_in_saved_checkpoint(self):
+        data = {"retired_loader_option": 16, "imgsz": 128}
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "legacy.yaml"
-            path.write_text("data:\n  drawing_pad_multiple: 64\n  load_dataset_examples: 3\n", encoding="utf-8")
-            config = load_config(path)
-            legacy = {"config": {"data": {"drawing_pad_multiple": 64, "load_dataset_examples": 3}}}
-            restored = config_from_pt_data(legacy)
-            self.assertEqual(restored.data, config.data)
-            self.assertEqual(config.data.load_dataset_examples, 3)
-            self.assertNotIn("drawing_pad_multiple", config.data.model_dump())
-            self.assertNotIn("drawing_pad_multiple", DataSettings.model_json_schema()["properties"])
+            path = Path(directory) / "old.pt"
+            torch.save({"config": {"data": data}}, path)
+            resumed, _, _ = Train._prepare_config(Config(training={"checkpoint_path": path}),
+                                                  UNSET, UNSET, "cpu", {})
+            self.assertEqual(resumed.data, DataSettings(imgsz=128))
+            with self.assertRaisesRegex(ValueError, "retired_loader_option"):
+                Config(data=data)
 
     def test_new_runs_get_unique_directories_but_resume_reuses_directory(self):
         with tempfile.TemporaryDirectory() as directory:

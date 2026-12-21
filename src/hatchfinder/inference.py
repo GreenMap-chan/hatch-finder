@@ -78,9 +78,9 @@ def image_to_tensor(model, image: Image.Image, mode: str) -> torch.Tensor:
 
 
 def convert_images_to_tensors(model, drawing: Image.Image, mask: Image.Image, hatch: Image.Image):
-    drawing_tensor = model._image_to_tensor(drawing, "RGB")
-    mask_tensor = (model._image_to_tensor(mask, "L") > 0.5).float()
-    hatch_tensor = model._image_to_tensor(hatch, "RGB")
+    drawing_tensor = image_to_tensor(model, drawing, "RGB")
+    mask_tensor = (image_to_tensor(model, mask, "L") > 0.5).float()
+    hatch_tensor = image_to_tensor(model, hatch, "RGB")
     return drawing_tensor, mask_tensor, hatch_tensor
 
 
@@ -144,7 +144,7 @@ def infer(
         if scaled_drawing.size != drawing.size:
             heatmap = F.interpolate(heatmap, size=(drawing.height, drawing.width),
                                     mode="bilinear", align_corners=False)
-            mask_tensor = (model._image_to_tensor(mask, "L") > 0.5).float()
+            mask_tensor = (image_to_tensor(model, mask, "L") > 0.5).float()
             heatmap.mul_(mask_tensor)
 
         if debug_path is not None:
@@ -154,7 +154,7 @@ def infer(
             if scaled_drawing.size != drawing.size:
                 with drawing.convert("RGB") as original:
                     drawing_tensor = to_tensor(original).unsqueeze(0)
-            model._save_inference_debug(
+            save_inference_debug(
                 drawing_tensor, mask_tensor, heatmap, debug_path, drawing_name, confidence
             )
     return heatmap

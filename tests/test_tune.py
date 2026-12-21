@@ -58,7 +58,7 @@ class TuneTests(unittest.TestCase):
         for enabled in (False, True):
             config = space.config({switch: enabled})
             config.training.freeze_epochs = {"hatch_encoder": 2}
-            config.model = config.model.with_overrides({"transformers": [{"level": 2}]})
+            config.model = config.model.with_overrides({"levels": [{}, {}, {"drawing": {"transformer": {}}}]})
             actual = HatchFinder(config, device="cpu").get_model_size()
             config.runtime.device = "cuda"
             with patch.object(RuntimeSettings, "resolve_device", side_effect=AssertionError("attempted placement")):
@@ -467,20 +467,17 @@ class TuneTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "batch_size=1"):
             space.config({maps: True})
 
-    def test_legacy_pixel_section_trials_and_study_can_resume(self):
+    def test_resume_signature_changes_when_pixel_search_domain_changes(self):
         path = "model.pixel_correlation"
         self.spec["parameters"] = [{"paths": [path], "values": [{"enabled": False}, {"enabled": True}]}]
         search, space = self.setup_search()
         signature = _signature(search.settings, space)
         current = search.settings.parameters[0].values[1]
-        old = {k: v for k, v in current.items() if k != "compute_maps"}
-        self.assertEqual(search._encoded({path: old}), {path: 1})
-        self.assertEqual(space.key({path: old}), space.key({path: current}))
-        self.assertNotEqual(space.key({path: old}), space.key({path: {**old, "compute_maps": False}}))
-        del space.legacy_base["pixel_correlation"]["compute_maps"]
-        for value in search.settings.parameters[0].values:
-            del value["compute_maps"]
-        self.assertEqual(signature, _signature(search.settings, space))
+        self.assertTrue(current["compute_maps"])
+        self.assertEqual(search._encoded({path: current}), {path: 1})
+        self.assertNotEqual(space.key({path: current}), space.key({path: {**current, "compute_maps": False}}))
+        search.settings.parameters[0].values[1]["compute_maps"] = False
+        self.assertNotEqual(signature, _signature(search.settings, space))
 
     def test_pixel_switch_collapses_off_trials_for_every_algorithm(self):
         switch = "model.pixel_correlation.enabled"
@@ -512,7 +509,7 @@ class TuneTests(unittest.TestCase):
                     rows = {r["trial"]: r for r in csv.DictReader(stream)}
                 self.assertEqual(rows["0"][width], "")
 
-    def test_resume_reuses_legacy_reservations_before_allocating_another_gpu(self):
+    def test_resume_reuses_duplicate_reservations_before_allocating_another_gpu(self):
         switch, width = ("model.pixel_correlation." + field for field in ("enabled", "hidden_channels"))
         self.spec.update(algorithm="random", parameters=[{"paths": [switch], "values": [False, True]},
                                                           {"paths": [width], "values": [16, 32, 64]}])
@@ -554,51 +551,54 @@ class TuneTests(unittest.TestCase):
                 loss = 1.0 if status == "completed" else None
                 self.assertIsNone(search.ask([Trial(0, {}, status, best_valid_loss=loss)]))
 
-    def test_empty_attention_lists_and_indexed_parameters(self):
+    def test_optional_attention_blocks_and_nested_parameters(self):
         self.spec["algorithm"] = "random"
-        for levels, field, choices in (
-            ("model.hatch_transformers", "num_heads", [4, 8]),
-            ("model.transformers", "mlp_ratio", [2.0, 4.0]),
-            ("model.cross_attention.levels", "token_budget", [16, 36]),
+        for branch, name, field, choices in (
+            ("hatch", "transformer", "num_heads", [4, 8]),
+            ("drawing", "transformer", "mlp_ratio", [2.0, 4.0]),
+            ("matching", "cross_attention", "token_budget", [16, 36]),
         ):
+            levels = f"model.levels[2].{branch}.{name}"
             with self.subTest(levels=levels):
-                child = levels + "[0]." + field
+                child = levels + "." + field
                 self.spec["parameters"] = [{"paths": [child], "values": choices},
-                                           {"paths": [levels], "values": [[], [{"level": 2}]]}]
+                                           {"paths": [levels], "values": [None, {}]}]
                 search, space = self.setup_search()
                 trials = []
                 while (point := search.ask(trials)) is not None:
                     self.assertLess(len(trials), 3)
                     model = space.config(point).model
-                    blocks = model.cross_attention.levels if levels.endswith(".levels") else getattr(model, levels.split(".")[1])
-                    if blocks:
-                        self.assertEqual(getattr(blocks[0], field), point[child])
+                    block = getattr(getattr(model.levels[2], branch), name)
+                    if block is not None:
+                        self.assertEqual(getattr(block, field), point[child])
                     else:
                         self.assertNotIn(child, point)
                     trials.append(Trial(len(trials), point, "running"))
-                self.assertEqual(trials[0].params, {levels: []})
+                self.assertEqual(trials[0].params, {levels: None})
                 self.assertEqual(sorted(t.params[child] for t in trials[1:]), choices)
 
     def test_nested_switches_neutralize_incompatible_inherited_defaults(self):
         base_file = self.root / "base.yaml"
         base = yaml.safe_load(base_file.read_text())
-        base["model"] = load_config(base_file).model.as_legacy_dict()
-        base["model"]["cross_attention"] = {"levels": [{"level": 2}], "hatch_scales": [1.0, 2.0]}
-        base["model"]["transformers"] = [{"level": 2, "num_blocks": 2, "window_size": 8, "global_downsample": 2}]
+        base["model"] = load_config(base_file).model.model_dump()
+        base["model"]["cross_attention"] = {"hatch_scales": [1.0, 2.0]}
+        stage = base["model"]["levels"][2]
+        stage["matching"]["cross_attention"] = {}
+        stage["drawing"]["transformer"] = {"num_blocks": 2, "window_size": 8, "global_downsample": 2}
         base["training"]["pixel_correlation_lr_multiplier"] = 0.1
         base_file.write_text(yaml.safe_dump(base))
-        window, stride = ("model.transformers[0]." + s for s in ("window_size", "global_downsample"))
-        levels, scales = ("model.cross_attention." + s for s in ("levels", "hatch_scales"))
+        window, stride = ("model.levels[2].drawing.transformer." + s for s in ("window_size", "global_downsample"))
+        levels, scales = "model.levels[2].matching.cross_attention", "model.cross_attention.hatch_scales"
         self.spec["parameters"] = [{"paths": [stride], "values": [2, 4]}, {"paths": [window], "values": [None, 8]},
                                    {"paths": [scales], "values": [[1.0], [1.0, 2.0]]},
-                                   {"paths": [levels], "values": [[], [{"level": 2}]]},
+                                   {"paths": [levels], "values": [None, {}]},
                                    {"paths": [LR], "values": [0.000004, 0.0004]}]
         _, space = self.setup_search()
-        disabled = {window: None, levels: [], LR: 0.000004}
+        disabled = {window: None, levels: None, LR: 0.000004}
         self.assertEqual(space.project({**disabled, scales: [2.0], stride: 4}), disabled)
         config = space.config(disabled)
         self.assertEqual(config.model.cross_attention.hatch_scales, [1.0])
-        self.assertIsNone(config.model.transformers[0].global_downsample)
+        self.assertIsNone(config.model.levels[2].drawing.transformer.global_downsample)
         self.assertEqual(config.training.pixel_correlation_lr_multiplier, 1.0)
         self.assertEqual(space.config(space.baseline).model.cross_attention.hatch_scales, [1.0, 2.0])
 
@@ -689,7 +689,7 @@ class TuneTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "coordinate"):
             self.setup_search()
 
-    def test_cudnn_sdp_sweep_and_compatibility_with_existing_studies(self):
+    def test_cudnn_sdp_sweep_and_signature(self):
         path = "runtime.enable_cudnn_sdp"
         self.spec["parameters"] = [{"paths": [path], "values": [False, True]}]
         _, space = self.setup_search()
@@ -697,7 +697,7 @@ class TuneTests(unittest.TestCase):
             self.assertIs(space.config({path: value}).runtime.enable_cudnn_sdp, value)
         settings, _ = load_settings(self.path)
         inherited = _signature(settings, space)
-        self.assertEqual(space.base["runtime"], {"device": "cpu"})  # Historical snapshot.
+        self.assertIsNone(space.base["runtime"]["enable_cudnn_sdp"])
         space.base["runtime"]["enable_cudnn_sdp"] = False
         self.assertNotEqual(_signature(settings, space), inherited)
 

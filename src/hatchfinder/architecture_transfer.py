@@ -52,8 +52,9 @@ def _signature(name, config):
     return None
 
 
-def transfer_weights(model, path):
-    data = torch.load(path, map_location="cpu", weights_only=True)
+def transfer_weights(model, path, *, data=None):
+    if data is None:
+        data = torch.load(path, map_location="cpu", weights_only=True)
     old_config = model_config_from_pt_data(data)
     if old_config is None:
         raise ValueError("Architecture transfer requires a .pt file with model configuration")

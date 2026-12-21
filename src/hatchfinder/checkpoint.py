@@ -45,7 +45,7 @@ def load_checkpoint(model, optimizer, scheduler, path) -> tuple[int, float | Non
 
 
 def restore_training_checkpoint(model, optimizer, scheduler, path, *, include_progress=False):
-    checkpoint = torch.load(path, map_location=model.device, weights_only=True)
+    checkpoint = model.config._pending_weights.take(path)
     checkpoint_config = checkpoint.get("config")
     if checkpoint_config is not None:
         saved_model = ModelSettings.model_validate(checkpoint_config.get("model"))
@@ -54,21 +54,7 @@ def restore_training_checkpoint(model, optimizer, scheduler, path, *, include_pr
 
     model.load_state_dict(checkpoint["model_state_dict"])
     if optimizer:
-        state = checkpoint["optimizer_state_dict"]
-        if checkpoint_config and "levels" not in checkpoint_config.get("model", {}):
-            # Old YAML could register attention modules in any order. Adam slots
-            # are positional, while model weights have names. Align the original
-            # training groups to the new shallow-to-deep registration order.
-            named = dict(model.named_parameters())
-            names_by_id = {id(p): name for name, p in named.items()}
-            saved_order = {name: i for i, name in enumerate(checkpoint["model_state_dict"])}
-            for old, current in zip(state["param_groups"], optimizer.param_groups):
-                names = [names_by_id.get(id(p)) for p in current["params"]]
-                members = set(names)
-                if names == [name for name in named if name in members] and len(old["params"]) == len(names):
-                    ids = dict(zip(sorted(names, key=saved_order.__getitem__), old["params"]))
-                    old["params"] = [ids[name] for name in names]
-        optimizer.load_state_dict(state)
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
     if scheduler:
         scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
     progress = checkpoint.get("epoch_progress")
@@ -113,7 +99,7 @@ def load_model(model, path: Path):
             exclude=runtime_options
         ):
             raise ValueError("Weights model configuration does not match the current model")
-    model.load_state_dict(model._get_model_state_dict(data))
+    model.load_state_dict(model_state_dict(data))
 
 
 def convert_checkpoint_to_model(

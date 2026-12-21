@@ -115,6 +115,6 @@ class TrainingImageSizeTests(unittest.TestCase):
             ({"rect": True}, 96, True, True), ({"imgsz": 80}, 80, False, True),
             ({"imgsz": None}, None, False, True),
         ):
-            resumed, reset = Train._prepare_config(Config(training={"checkpoint_path": checkpoint},
+            resumed, reset, _ = Train._prepare_config(Config(training={"checkpoint_path": checkpoint},
                                                           data=overrides), UNSET, self.root, UNSET, {})
             self.assertEqual((resumed.data.imgsz, resumed.data.rect, reset), (expected_size, rect, changed))

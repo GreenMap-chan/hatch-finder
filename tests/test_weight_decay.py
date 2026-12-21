@@ -18,8 +18,7 @@ class WeightDecayTests(unittest.TestCase):
     def test_model_parameter_groups(self):
         model = HatchFinder(
             device="cpu",
-            transformers=[{"level": 2}],
-            hatch_transformers=[{"level": 2}],
+            levels=[{}, {}, {"drawing": {"transformer": {}}, "hatch": {"transformer": {}}}],
         )
         frozen = next(model.parameters())
         frozen.requires_grad_(False)
@@ -77,13 +76,9 @@ class WeightDecayTests(unittest.TestCase):
         for param, original in zip(model.parameters(), before):
             torch.testing.assert_close(param, original, rtol=0, atol=0)
 
-    def test_legacy_filter_is_ignored_and_not_serialized(self):
-        data = {"decay_parameters": ["nonexistent"], "weight_decay": 0.03}
-        settings = TrainingSettings.model_validate(data)
-        self.assertEqual(settings.weight_decay, 0.03)
-        self.assertNotIn("decay_parameters", settings.model_dump())
-        self.assertNotIn("decay_parameters", TrainingSettings.model_json_schema()["properties"])
-        self.assertEqual(data["decay_parameters"], ["nonexistent"])
+    def test_retired_filter_and_unknown_fields_are_rejected(self):
+        with self.assertRaises(ValidationError):
+            TrainingSettings(decay_parameters=["nonexistent"])
         with self.assertRaises(ValidationError):
             TrainingSettings(weight_decayy=0.03)
 

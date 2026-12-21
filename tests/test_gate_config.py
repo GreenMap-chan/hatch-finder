@@ -8,38 +8,38 @@ from hatchfinder import HatchFinder
 from hatchfinder.config import Config, ModelSettings
 
 
-class LegacyGateConfigTests(unittest.TestCase):
-    def legacy_config(self, levels):
-        return {
-            "drawing_channels": [8] * levels,
-            "hatch_channels": [8] * levels,
-            "hatch_pool_sizes": [2] * levels,
-            "match_dims": [8] * levels,
-            "match_feature_dims": [8] * levels,
-            "drawing_residual_blocks": [1] * levels,
-            "hatch_residual_blocks": [1] * levels,
-        }
+class GateConfigTests(unittest.TestCase):
+    def config(self, depth):
+        return {"levels": [
+            {
+                "drawing": {"channels": 8},
+                "hatch": {"channels": 8, "pool_size": 2},
+                "matching": {"dim": 8, "feature_dim": 8},
+            }
+            for _ in range(depth)
+        ]}
 
-    def test_missing_gates_follow_level_count_without_mutating_input(self):
-        for levels in (1, 3, 4):
-            with self.subTest(levels=levels):
-                data = self.legacy_config(levels)
+    def test_explicit_levels_use_local_gate_defaults_without_mutating_input(self):
+        for depth in (1, 3, 4):
+            with self.subTest(depth=depth):
+                data = self.config(depth)
                 settings = ModelSettings.model_validate(data)
-                self.assertEqual(settings.match_gate_initial_values,
-                                 [0.01] * (levels - 1) + [1.0])
-                self.assertNotIn("match_gate_initial_values", data)
-        self.assertEqual(ModelSettings().match_gate_initial_values, [0.01, 0.01, 1.0])
+                self.assertEqual([stage.matching.initial_gate for stage in settings.levels], [0.01] * depth)
+                self.assertEqual(data, self.config(depth))
+        self.assertEqual([stage.matching.initial_gate for stage in ModelSettings().levels], [0.01, 0.01, 1.0])
 
-    def test_explicit_gates_are_preserved_and_invalid_lengths_rejected(self):
-        data = self.legacy_config(4)
-        settings = ModelSettings(**data, match_gate_initial_values=[0.3] * 4)
-        self.assertEqual(settings.match_gate_initial_values, [0.3] * 4)
-        for gates in ([], [0.01, 0.01, 1.0]):
-            with self.subTest(gates=gates), self.assertRaises(ValidationError):
-                ModelSettings(**data, match_gate_initial_values=gates)
+    def test_explicit_gates_are_preserved_and_parallel_settings_rejected(self):
+        data = self.config(4)
+        for level in data["levels"]:
+            level["matching"]["initial_gate"] = 0.3
+        settings = ModelSettings(**data)
+        self.assertEqual([level.matching.initial_gate for level in settings.levels], [0.3] * 4)
+        for field in ("drawing_channels", "hatch_channels", "match_gate_initial_values"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValidationError, field):
+                ModelSettings(**{field: [8, 8, 8]})
 
-    def test_legacy_weights_and_checkpoint_preserve_trained_gates_and_output(self):
-        data = self.legacy_config(4)
+    def test_weights_and_checkpoint_preserve_trained_gates_and_output(self):
+        data = self.config(4)
         original = HatchFinder(Config(model=ModelSettings(**data)), device="cpu").eval()
         with torch.no_grad():
             for gate in original.heatmap_decoder.match_gates.values():

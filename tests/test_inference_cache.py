@@ -5,7 +5,7 @@ from unittest.mock import patch
 import torch
 from PIL import Image
 
-from hatchfinder import CrossAttentionSettings, HatchFinder, load_config
+from hatchfinder import HatchFinder, load_config
 from hatchfinder.config import RuntimeSettings
 
 
@@ -13,13 +13,22 @@ class InferenceCacheTests(unittest.TestCase):
     def setUp(self):
         config = load_config(Path(__file__).resolve().parents[1] / "examples/smoke_test.yaml")
         config.model.pixel_correlation.enabled = True
-        config.model.cross_attention = [CrossAttentionSettings(level=2, num_heads=2)]
+        config.model.levels[2].matching.cross_attention = {"num_heads": 2}
         self.model = HatchFinder(config, device="cpu")
         self.drawing = Image.new("RGB", (24, 18), "white")
         self.drawing.paste("black", (5, 3, 17, 11))
         self.mask = Image.new("L", self.drawing.size, 255)
         self.hatch = Image.new("RGB", (7, 9), "gray")
         self.inputs = (self.drawing, self.mask, self.hatch)
+
+    def test_drawing_cache_keeps_only_skip_features_and_projections(self):
+        heat = self.model.infer(*self.inputs, drawing_key="drawing")
+        features, vectors = next(iter(self.model._drawing_cache.entries.values()))
+        self.assertEqual(len(features), len(self.model.heatmap_decoder.blocks))
+        self.assertEqual(len(vectors), len(features) + 1)
+        self.assertIsNotNone(vectors[-1])
+        cached = self.model.infer(*self.inputs, drawing_key="drawing")
+        torch.testing.assert_close(cached, heat, rtol=0, atol=0)
 
     def test_branch_hits_and_outputs_with_new_tiles_masks_and_legends(self):
         tile = self.drawing.transpose(Image.Transpose.FLIP_LEFT_RIGHT)

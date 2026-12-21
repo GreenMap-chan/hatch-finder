@@ -13,44 +13,43 @@ class TransformerConfigTests(unittest.TestCase):
         cases = [
             {"level": -1},
             {"level": 3},
-            {"level": 2, "num_head": 3},
-            {"level": 2, "num_heads": 0},
-            {"level": 2, "num_heads": 3},
-            {"level": 2, "num_blocks": 0},
-            {"level": 2, "downsample": 0},
-            {"level": 2, "mlp_ratio": 0},
-            {"level": 2, "mlp_ratio": 0.001},
-            {"level": 2, "mlp_ratio": float("inf")},
-            {"level": 2, "dropout": -0.1},
-            {"level": 2, "dropout": 1.1},
-            {"level": 2, "initial_gate": float("nan")},
+            {"num_head": 3},
+            {"num_heads": 0},
+            {"num_heads": 3},
+            {"num_blocks": 0},
+            {"downsample": 0},
+            {"mlp_ratio": 0},
+            {"mlp_ratio": 0.001},
+            {"mlp_ratio": float("inf")},
+            {"dropout": -0.1},
+            {"dropout": 1.1},
+            {"initial_gate": float("nan")},
         ]
         for settings in cases:
             with self.subTest(settings=settings), self.assertRaises(ValidationError):
-                ModelSettings(transformers=[settings])
+                ModelSettings().with_overrides({"levels": [{}, {}, {"drawing": {"transformer": settings}}]})
 
-    def test_duplicate_levels_are_rejected(self):
-        with self.assertRaisesRegex(ValidationError, "duplicate transformer level"):
-            ModelSettings(transformers=[{"level": 2}, {"level": 2}])
+    def test_indexed_lists_are_rejected(self):
+        with self.assertRaises(ValidationError):
+            ModelSettings(transformers=[{"level": 2}])
 
     def test_positional_encoding_channel_constraint(self):
         with self.assertRaisesRegex(ValidationError, "divisible by 4"):
-            ModelSettings(
-                drawing_channels=[32, 64, 126],
-                group_norm_groups_drawings=2,
-                transformers=[{"level": 2, "num_heads": 2}],
-            )
+            ModelSettings().with_overrides({
+                "group_norm_groups_drawings": 2,
+                "levels": [{}, {}, {"drawing": {"channels": 126, "transformer": {"num_heads": 2}}}],
+            })
 
     def test_valid_transformer_settings(self):
-        config = ModelSettings(transformers=[{"level": 0}, {"level": 2}])
-        self.assertEqual([t.level for t in config.transformers], [0, 2])
+        config = ModelSettings().with_overrides({"levels": [
+            {"drawing": {"transformer": {}}}, {}, {"drawing": {"transformer": {}}},
+        ]})
+        self.assertEqual([i for i, stage in enumerate(config.levels) if stage.drawing.transformer], [0, 2])
 
     def test_hatch_transformer_settings_and_forward(self):
-        with self.assertRaisesRegex(ValidationError, "duplicate hatch transformer level"):
-            ModelSettings(hatch_transformers=[{"level": 2}, {"level": 2}])
         with self.assertRaisesRegex(ValidationError, "hatch transformer channels"):
-            ModelSettings(hatch_transformers=[{"level": 2, "num_heads": 3}])
-        config = ModelSettings(hatch_transformers=[{"level": 2, "downsample": 2}])
+            ModelSettings().with_overrides({"levels": [{}, {}, {"hatch": {"transformer": {"num_heads": 3}}}]})
+        config = ModelSettings().with_overrides({"levels": [{}, {}, {"hatch": {"transformer": {"downsample": 2}}}]})
         from hatchfinder.hatch_encoder import HatchEncoder
         features = HatchEncoder(config)(torch.rand(1, 3, 24, 40))
         self.assertEqual([tuple(x.shape[-2:]) for x in features], [(24, 40), (12, 20), (6, 10)])
@@ -79,10 +78,8 @@ class CheckpointCompatibilityTests(unittest.TestCase):
         buffer.seek(0)
         return buffer
 
-    def test_old_checkpoint_without_transformers_resumes(self):
-        config = self.model.config.model.as_legacy_dict()
-        del config["transformers"]
-        del config["hatch_transformers"]
+    def test_checkpoint_without_optional_transformer_fields_resumes(self):
+        config = self.model.config.model.model_dump(exclude_none=True)
         with self.checkpoint_buffer(config) as buffer:
             result = self.model.load_checkpoint(None, None, buffer)
         self.assertEqual(result, (5, 0.25, 2))

@@ -19,8 +19,7 @@ class RefactoringTests(unittest.TestCase):
         config = AugmentationSettings(
             horizontal_flip_probability=0,
             vertical_flip_probability=0,
-            drawing_rotate_90_probability=0,
-            hatch_rotate_90_probability=0,
+            rotate_90_probability=0,
             affine_probability=0,
             brightness_probability=0,
             contrast_probability=0,

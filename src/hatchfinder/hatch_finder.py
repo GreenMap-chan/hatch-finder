@@ -1,4 +1,3 @@
-
 from collections.abc import Hashable
 from typing import Any, Literal
 
@@ -95,7 +94,7 @@ class HatchFinder(nn.Module):
             self.to(config.runtime.resolve_device())
 
         if pt_data is not None:
-            self.load_state_dict(self._get_model_state_dict(pt_data))
+            self.load_state_dict(checkpoint.model_state_dict(pt_data))
 
     def get_model_size(self):
         return sum(
@@ -158,9 +157,6 @@ class HatchFinder(nn.Module):
                 f"{tuple(drawing.shape[-2:])} and {tuple(mask.shape[-2:])}"
             )
 
-    def _image_to_tensor(self, image: Image.Image, mode: str) -> torch.Tensor:
-        return inference.image_to_tensor(self, image, mode)
-
     def _encode_hatch(self, hatch: torch.Tensor):
         native_size = tuple(hatch.shape[-2:])
         sizes = {
@@ -197,7 +193,8 @@ class HatchFinder(nn.Module):
 
             drawing_vectors[level] = self.drawing_projections[key](features)
 
-        return drawing_features, drawing_vectors
+        # The decoder only needs skip features above the deepest projection.
+        return drawing_features[:-1], drawing_vectors
 
     def convert_images_to_tensors(self, drawing: Image.Image, mask: Image.Image, hatch: Image.Image):
         return inference.convert_images_to_tensors(self, drawing, mask, hatch)
@@ -282,38 +279,10 @@ class HatchFinder(nn.Module):
                                drawing_key=drawing_key, hatch_key=hatch_key,
                                compute_pixel_correlation=compute_pixel_correlation)
 
-    @staticmethod
-    def _save_inference_debug(
-        drawing: torch.Tensor,
-        mask: torch.Tensor,
-        heatmap: torch.Tensor,
-        debug_path: Path,
-        drawing_name: str,
-        confidence: float,
-    ) -> None:
-        inference.save_inference_debug(
-            drawing, mask, heatmap, debug_path, drawing_name, confidence
-        )
-
-    def get_target_image_tensor(self, target: Image.Image):
-        target_tensor = self._image_to_tensor(target, "L")
-        target_tensor = (target_tensor > 0.5).float()
-        return target_tensor
-
     def get_example_loss(self, drawing: torch.Tensor, mask: torch.Tensor, hatch: torch.Tensor, target_tensor: torch.Tensor):
+        mask = mask.to(self.device, non_blocking=True)
         logits = self(drawing, mask, hatch)
-        return self._get_loss(logits, target_tensor, mask)
-
-    def _get_loss(
-        self,
-        logits: torch.Tensor,
-        target_tensor: torch.Tensor,
-        mask: torch.Tensor,
-    ):
-        return losses.get_loss(logits, target_tensor, mask, self._get_dice)
-
-    def _get_dice(self, logits: torch.Tensor, target_tensor: torch.Tensor, mask: torch.Tensor):
-        return losses.get_dice(logits, target_tensor, mask)
+        return losses.get_loss(logits, target_tensor, mask)
 
     def save_checkpoint(
         self,
@@ -340,10 +309,6 @@ class HatchFinder(nn.Module):
 
     def load_model(self, path: Path):
         checkpoint.load_model(self, path)
-
-    @staticmethod
-    def _get_model_state_dict(pt_data: object) -> dict[str, torch.Tensor]:
-        return checkpoint.model_state_dict(pt_data)
 
     def clip_grad_norm(self):
         gradient_norm = torch.nn.utils.clip_grad_norm_(

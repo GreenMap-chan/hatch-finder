@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from .config import Config, ModelSettings, config_from_pt_data, model_config_from_pt_data, save_config, merge_model_settings
 from .architecture_transfer import transfer_weights
-from .checkpoint import restore_training_checkpoint
+from .checkpoint import model_state_dict, restore_training_checkpoint
 from .freezing import FreezeSchedule
 from .hatch_dataset import HatchDataset
 from .image_geometry import canvas_size
@@ -70,7 +70,7 @@ class Train:
         device: Literal["auto", "cpu", "cuda"] | _Unset = UNSET,
         **training_overrides: Any,
     ) -> None:
-        config, dataset_changed = self._prepare_config(
+        config, dataset_changed, source_data = self._prepare_config(
             config, output_path, dataset_path, device, training_overrides
         )
         if config.data.dataset is None:
@@ -101,9 +101,12 @@ class Train:
         transfer_report = None
         if transfer:
             source = config.training.load_model_path or config.training.checkpoint_path
-            transfer_report = transfer_weights(self.model, source)
-        elif config.training.load_model_path is not None and self.checkpoint_path is None:
-            self.model.load_model(config.training.load_model_path)
+            transfer_report = transfer_weights(self.model, source, data=source_data)
+        elif self.checkpoint_path is not None:
+            # The scheduler is created later, once the loader length is known.
+            self.model.config._pending_weights = config._pending_weights
+        elif config.training.load_model_path is not None:
+            self.model.load_state_dict(model_state_dict(source_data))
 
         if config.training.freeze_epochs:
             self._freeze_schedule = FreezeSchedule(self.model, config.training.freeze_epochs)
@@ -127,11 +130,11 @@ class Train:
         dataset_path: Path | str | _Unset,
         device: Literal["auto", "cpu", "cuda"] | _Unset,
         training_overrides: dict[str, Any],
-    ) -> tuple[Config, bool]:
+    ) -> tuple[Config, bool, dict | None]:
         if config is None:
             config = Config()
-        else:
-            config = config.model_copy(deep=True)
+        pending = config._pending_weights
+        config = config.model_copy(deep=True)
 
         resumable_settings = {"epochs", "max_consecutive_skipped_updates", "validation_interval", "freeze_epochs"}
         resume_overrides = resumable_settings & (config.training.model_fields_set | training_overrides.keys())
@@ -162,17 +165,19 @@ class Train:
 
         checkpoint_path = config.training.checkpoint_path
         dataset_changed = False
+        source_data = None
         if config.training.load_new_model_config:
             source = config.training.load_model_path or checkpoint_path
             if source is None:
                 raise ValueError("load_new_model_config requires load_model_path or checkpoint_path")
-            saved = model_config_from_pt_data(torch.load(source, map_location="cpu", weights_only=True))
+            source_data = pending.take(source)
+            saved = model_config_from_pt_data(source_data)
             if saved is None:
                 raise ValueError("Architecture transfer requires a .pt file with model configuration")
             config.model = ModelSettings.model_validate(merge_model_settings(
-                saved, config.model.transfer_overrides(),
+                saved, config.model.model_dump(exclude_unset=True),
             ))
-            return config, False
+            return config, False, source_data
         if checkpoint_path is not None:
             allowed_overrides = resumable_settings | {"checkpoint_path", "load_new_model_config"}
             unsupported_overrides = training_overrides.keys() - allowed_overrides
@@ -182,11 +187,9 @@ class Train:
                     f"{sorted(unsupported_overrides)}"
                 )
 
-            checkpoint = torch.load(
-                checkpoint_path,
-                map_location="cpu",
-                weights_only=True,
-            )
+            path = checkpoint_path.resolve()
+            stamp = path.stat().st_mtime_ns
+            checkpoint = torch.load(path, map_location="cpu", weights_only=True)
             checkpoint_config = config_from_pt_data(checkpoint)
             if checkpoint_config is None:
                 checkpoint_config = Config()
@@ -233,18 +236,12 @@ class Train:
                     **checkpoint_config.runtime.model_dump(exclude_unset=True), **runtime_overrides,
                 })
             checkpoint_config.training.checkpoint_path = checkpoint_path
+            checkpoint_config._pending_weights.snapshot = (path, stamp, checkpoint)
             config = checkpoint_config
 
-        if (
-            config.training.load_model_path is not None
-            and config.training.checkpoint_path is None
-        ):
-            weights = torch.load(
-                config.training.load_model_path,
-                map_location="cpu",
-                weights_only=True,
-            )
-            weights_model_config = model_config_from_pt_data(weights)
+        elif config.training.load_model_path is not None:
+            source_data = torch.load(config.training.load_model_path, map_location="cpu", weights_only=True)
+            weights_model_config = model_config_from_pt_data(source_data)
             if weights_model_config is not None:
                 pixel = config.model.pixel_correlation
                 if "compute_maps" in pixel.model_fields_set:
@@ -262,7 +259,7 @@ class Train:
                         saved.dropout = block.dropout
                 config.model = weights_model_config
 
-        return config, dataset_changed
+        return config, dataset_changed, source_data
 
     @staticmethod
     def _create_output_directory(directory: Path, *, reuse: bool) -> Path:
@@ -721,11 +718,12 @@ class Train:
                 example["hatch"], example["target"],
             )
 
-        logits = self.model(example["drawing"], example["search_mask"], example["hatch"])
+        mask = example["search_mask"].to(self.model.device, non_blocking=True)
+        logits = self.model(example["drawing"], mask, example["hatch"])
         return losses.get_loss(
             logits,
             example["target"],
-            example["search_mask"],
+            mask,
             dice_fn=lambda outputs, targets, mask: losses.get_tversky(
                 outputs, targets, mask,
                 fp_weight=self.config.training.tversky_fp_weight,

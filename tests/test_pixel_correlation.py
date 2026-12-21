@@ -157,12 +157,12 @@ class PixelCorrelationTests(unittest.TestCase):
                 restored.infer(*images)
                 self.assertEqual(maps.call_count, 1)
 
-    def test_legacy_enabled_models_keep_maps_and_allow_fine_tuning_without_them(self):
+    def test_published_enabled_models_keep_maps_and_allow_fine_tuning_without_them(self):
         with tempfile.TemporaryDirectory() as directory:
             config = self.config()
             model = HatchFinder(config)
-            path = Path(directory) / "legacy.pt"
-            weights = config.model.as_legacy_dict()
+            path = Path(directory) / "base.pt"
+            weights = config.model.model_dump()
             del weights["pixel_correlation"]["compute_maps"]
             torch.save({"model_config": weights, "model_state_dict": model.state_dict()}, path)
             self.assertTrue(HatchFinder(load_model_path=path, device="cpu").config.model.pixel_correlation.uses_maps)

@@ -119,7 +119,6 @@ data:
   dataset: null  # Set in your local YAML or pass dataset_path to Train.
   imgsz: 896
   rect: false
-  load_dataset_examples: 16
   search_mask_generation:
     enabled: true
     negative_fraction: 0.20

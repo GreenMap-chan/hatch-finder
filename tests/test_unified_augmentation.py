@@ -138,9 +138,8 @@ class UnifiedAugmentationTests(unittest.TestCase):
         for drawing_shift, hatch_shift in zip(calls[0].args[2], calls[3].args[2]):
             self.assertLessEqual(abs(hatch_shift - 2*drawing_shift), 1)
 
-    def test_old_rotation_names_migrate_without_mutating_input(self):
-        raw = {'drawing_rotate_90_probability': .25, 'hatch_rotate_90_probability': .5,
-               'hatch': {'noise_probability': 0}}
+    def test_independent_rotation_round_trip_without_mutating_input(self):
+        raw = {'drawing': {'rotate_90_probability': .25}, 'hatch': {'rotate_90_probability': .5, 'noise_probability': 0}}
         unchanged = copy.deepcopy(raw)
         config = AugmentationSettings.model_validate(raw)
         self.assertEqual(raw, unchanged)
