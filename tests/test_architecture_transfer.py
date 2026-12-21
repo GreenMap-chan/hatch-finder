@@ -1,12 +1,13 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import torch
 
 from hatchfinder import Config, HatchFinder, Train, load_config
 from hatchfinder.architecture_transfer import transfer_weights
-from hatchfinder.config import ModelSettings, TransformerSettings, config_from_pt_data
+from hatchfinder.config import config_from_pt_data
 
 
 class ArchitectureTransferTests(unittest.TestCase):
@@ -31,30 +32,51 @@ class ArchitectureTransferTests(unittest.TestCase):
 
     def test_partial_yaml_inherits_before_validation_and_resolves_source(self):
         path = self.root / "config.yaml"
-        path.write_text("training:\n  load_new_model_config: true\n  load_model_path: source.pt\nmodel:\n  transformers:\n    - level: 2\n      num_heads: 4\n", encoding="utf-8")
+        path.write_text(
+            "training:\n  load_new_model_config: true\n  load_model_path: source.pt\n"
+            "model:\n  levels: [{}, {}, {drawing: {transformer: {num_heads: 4}}}]\n", encoding="utf-8"
+        )
         config = load_config(path)
-        self.assertEqual(config.model.drawing_channels, [8, 16, 32])
-        self.assertEqual(config.model.transformers[0].num_blocks, 1)
+        self.assertEqual([stage.drawing.channels for stage in config.model.levels], [8, 16, 32])
+        self.assertEqual(config.model.levels[2].drawing.transformer.num_blocks, 1)
 
-    def test_cross_attention_overrides_inherit_scales_and_replace_level_list(self):
+    def test_partial_transfer_consumes_one_read_without_copying_weights_into_the_model(self):
+        with patch.object(torch, "load", wraps=torch.load) as reads:
+            config = self.experiment({"levels": [{}, {}, {"drawing": {"transformer": {}}}]})
+            self.assertEqual(config, config.model_copy(deep=True))
+            self.assertIsNone(HatchFinder(config).config._pending_weights.snapshot)
+            trainer = Train(config)
+            self.assertEqual(reads.call_count, 1)
+        for obj in (config, trainer.config, trainer.model.config):
+            self.assertIsNone(obj._pending_weights.snapshot)
+            self.assertNotIn("_pending_weights", obj.model_dump(mode="json"))
+
+    def test_replaced_transfer_file_reloads_weights(self):
+        config = self.experiment({"levels": [{}, {}, {}]})
+        replacement = self.root / "new.pt"
+        with torch.no_grad():
+            self.source.heatmap_decoder.output.bias.fill_(3.)
+        self.source.save_weights(replacement)
+        config.training.load_model_path = replacement
+        trainer = Train(config)
+        self.assertEqual(trainer.model.heatmap_decoder.output.bias.item(), 3.)
+
+    def test_cross_attention_overrides_inherit_scales_and_per_level_settings(self):
         scales = [0.5, 1.0, 2.0]
-        source = HatchFinder(self.config, cross_attention={
-            "hatch_scales": scales, "levels": [{"level": 2, "num_heads": 4, "token_budget": 12}],
-        })
+        source = HatchFinder(self.config, cross_attention={"hatch_scales": scales}, levels=[
+            {}, {}, {"matching": {"cross_attention": {"num_heads": 4, "token_budget": 12}}},
+        ])
         source.save_weights(self.path)
-        for overrides in ({"cross_attention": {"levels": [{"level": 2}]}}, {"cross_attention": [{"level": 2}]}):
-            attention = self.experiment(overrides).model.cross_attention
-            self.assertEqual(attention.hatch_scales, scales)
-            self.assertEqual(attention.levels[0].token_budget, 36)
-        partial = source.config.model.model_dump()
-        partial["cross_attention"] = {"hatch_scales": [1.0]}
-        for overrides in (partial, {"hatch_scales": [1.0]}):
-            attention = self.experiment(overrides).model.cross_attention
-            self.assertEqual(attention.hatch_scales, [1.0])
-            self.assertEqual(attention.levels, source.config.model.cross_attention.levels)
+        model = self.experiment({"levels": [{}, {}, {"matching": {"cross_attention": {"num_heads": 2}}}]}).model
+        self.assertEqual(model.cross_attention.hatch_scales, scales)
+        self.assertEqual(model.levels[2].matching.cross_attention.num_heads, 2)
+        self.assertEqual(model.levels[2].matching.cross_attention.token_budget, 12)
+        changed = self.experiment({"cross_attention": {"hatch_scales": [1.0]}}).model
+        self.assertEqual(changed.cross_attention.hatch_scales, [1.0])
+        self.assertEqual(changed.levels, source.config.model.levels)
 
     def test_zero_gate_branch_preserves_predictions_and_old_weights(self):
-        trainer = Train(self.experiment({"transformers": [{"level": 2, "initial_gate": 0.0}]}))
+        trainer = Train(self.experiment({"levels": [{}, {}, {"drawing": {"transformer": {"initial_gate": 0.0}}}]}))
         for key, value in self.source.state_dict().items():
             self.assertTrue(torch.equal(value, trainer.model.state_dict()[key]), key)
         inputs = (torch.randn(1, 3, 16, 16), torch.ones(1, 1, 16, 16), torch.randn(1, 3, 16, 16))
@@ -66,7 +88,7 @@ class ArchitectureTransferTests(unittest.TestCase):
         self.assertIsNotNone(trainer.model.drawing_encoder.transformers["2"].gate.grad)
 
     def test_width_change_resets_entire_layer_and_loads_unaffected_layers(self):
-        config = self.experiment({"drawing_channels": [16, 16, 32]})
+        config = self.experiment({"levels": [{"drawing": {"channels": 16}}, {}, {}]})
         model = HatchFinder(config)
         original_bias = model.drawing_encoder.blocks[1][0].bias.detach().clone()
         report = transfer_weights(model, self.path)
@@ -75,10 +97,7 @@ class ArchitectureTransferTests(unittest.TestCase):
         self.assertTrue(any("parameter shape changed" in line for line in report))
 
     def test_added_level_maps_decoder_by_encoder_level(self):
-        changes = {"drawing_channels": [8, 16, 32, 32], "hatch_channels": [8, 16, 32, 32],
-                   "hatch_pool_sizes": [2, 3, 4, 4], "match_dims": [0, 0, 32, 32],
-                   "match_feature_dims": [0, 0, 8, 8], "match_gate_initial_values": [.01, .01, 1., 1.],
-                   "drawing_residual_blocks": [0, 0, 0, 0], "hatch_residual_blocks": [0, 0, 0, 0]}
+        changes = {"levels": [{}, {}, {}, self.config.model.levels[-1].model_dump()]}
         model = HatchFinder(self.experiment(changes))
         transfer_weights(model, self.path)
         for key, value in self.source.heatmap_decoder.blocks[0].state_dict().items():
@@ -122,28 +141,30 @@ class ArchitectureTransferTests(unittest.TestCase):
         self.assertEqual(resumed._restore_training(resumed.create_scheduler(10, 0), 10, 0), (.4, 0))
         self.assertEqual(resumed.start_epoch, 1)
 
-    def test_nested_inheritance_and_explicit_empty_list(self):
+    def test_nested_inheritance_and_explicit_null(self):
         self.config.model.pixel_correlation.hidden_channels = 24
-        self.config.model.transformers = [TransformerSettings(level=2)]
-        self.config.model = ModelSettings.model_validate(self.config.model.model_dump())
+        self.config.model.levels[2].drawing.transformer = {}
         HatchFinder(self.config).save_weights(self.path)
-        config = self.experiment({"pixel_correlation": {"enabled": True}, "transformers": []})
+        config = self.experiment({"pixel_correlation": {"enabled": True},
+                                  "levels": [{}, {}, {"drawing": {"transformer": None}}]})
         self.assertEqual(config.model.pixel_correlation.hidden_channels, 24)
         self.assertTrue(config.model.pixel_correlation.enabled)
-        self.assertEqual(config.model.transformers, [])
+        self.assertIsNone(config.model.levels[2].drawing.transformer)
 
     def test_ambiguous_sources_rejected(self):
         with self.assertRaisesRegex(ValueError, "only one"):
             self.experiment(checkpoint_path=self.path)
 
     def test_heads_reset_attention_atomically_but_keep_feedforward_and_gate(self):
-        self.config.model.transformers = [TransformerSettings(level=2, num_heads=4)]
+        self.config.model.levels[2].drawing.transformer = {"num_heads": 4}
         source = HatchFinder(self.config)
         with torch.no_grad():
             source.drawing_encoder.transformers["2"].gate.fill_(.7)
             source.drawing_encoder.transformers["2"].transformer.layers[0].self_attn.out_proj.bias.fill_(5.)
         source.save_weights(self.path)
-        model = HatchFinder(self.experiment({"transformers": [{"level": 2, "num_heads": 8, "initial_gate": 0.0}]}))
+        model = HatchFinder(self.experiment({"levels": [
+            {}, {}, {"drawing": {"transformer": {"num_heads": 8, "initial_gate": 0.0}}},
+        ]}))
         layer = model.drawing_encoder.transformers["2"].transformer.layers[0]
         initial = layer.self_attn.in_proj_weight.detach().clone()
         transfer_weights(model, self.path)
@@ -153,18 +174,25 @@ class ArchitectureTransferTests(unittest.TestCase):
         self.assertAlmostEqual(model.drawing_encoder.transformers["2"].gate.item(), .7, places=6)
 
     def test_add_remove_blocks_and_branches(self):
-        changes = {"transformers": [{"level": 2, "num_blocks": 2}],
-                   "hatch_transformers": [{"level": 2}],
-                   "cross_attention": [{"level": 2}],
-                   "drawing_residual_blocks": [1, 0, 1],
-                   "pixel_correlation": {"enabled": True}}
+        changes = {
+            "levels": [{"drawing": {"residual_blocks": 1}}, {}, {
+                "drawing": {"transformer": {"num_blocks": 2}, "residual_blocks": 1},
+                "hatch": {"transformer": {}},
+                "matching": {"cross_attention": {}},
+            }],
+            "pixel_correlation": {"enabled": True},
+        }
         expanded = HatchFinder(self.experiment(changes))
         transfer_weights(expanded, self.path)
         expanded.save_weights(self.path)
-        reduced = HatchFinder(self.experiment({"transformers": [{"level": 2, "num_blocks": 1}],
-                                               "hatch_transformers": [], "cross_attention": [],
-                                               "drawing_residual_blocks": [0, 0, 0],
-                                               "pixel_correlation": {"enabled": False}}))
+        reduced = HatchFinder(self.experiment({
+            "levels": [{"drawing": {"residual_blocks": 0}}, {}, {
+                "drawing": {"transformer": {"num_blocks": 1}, "residual_blocks": 0},
+                "hatch": {"transformer": None},
+                "matching": {"cross_attention": None},
+            }],
+            "pixel_correlation": {"enabled": False},
+        }))
         transfer_weights(reduced, self.path)
         for key, value in reduced.state_dict().items():
             self.assertTrue(torch.equal(value, expanded.state_dict()[key]), key)
@@ -173,23 +201,23 @@ class ArchitectureTransferTests(unittest.TestCase):
         with torch.no_grad():
             self.source.heatmap_decoder.match_gates["2"].fill_(.6)
         self.source.save_weights(self.path)
-        model = HatchFinder(self.experiment({"match_dims": [8, 0, 32], "match_feature_dims": [4, 0, 8]}))
+        model = HatchFinder(self.experiment({"levels": [{"matching": {"dim": 8, "feature_dim": 4}}, {}, {}]}))
         transfer_weights(model, self.path)
         self.assertAlmostEqual(model.heatmap_decoder.match_gates["2"].item(), .6, places=6)
 
     def test_equal_size_projection_with_changed_pool_layout_is_reset(self):
-        model = HatchFinder(self.experiment({"hatch_channels": [8, 16, 128], "hatch_pool_sizes": [2, 3, 2]}))
+        model = HatchFinder(self.experiment({"levels": [{}, {}, {"hatch": {"channels": 128, "pool_size": 2}}]}))
         initial = model.hatch_projections["2"].weight.detach().clone()
         self.assertEqual(initial.shape, self.source.hatch_projections["2"].weight.shape)
         transfer_weights(model, self.path)
         self.assertTrue(torch.equal(initial, model.hatch_projections["2"].weight))
 
-    def test_replacement_list_entries_use_defaults_not_source_entry_settings(self):
-        self.config.model.transformers = [TransformerSettings(level=2, num_heads=4, num_blocks=3)]
+    def test_partial_level_inherits_unspecified_transformer_fields(self):
+        self.config.model.levels[2].drawing.transformer = {"num_heads": 4, "num_blocks": 3}
         HatchFinder(self.config).save_weights(self.path)
-        config = self.experiment({"transformers": [{"level": 2}]})
-        self.assertEqual(config.model.transformers[0].num_heads, 8)
-        self.assertEqual(config.model.transformers[0].num_blocks, 1)
+        config = self.experiment({"levels": [{}, {}, {"drawing": {"transformer": {"num_heads": 8}}}]})
+        self.assertEqual(config.model.levels[2].drawing.transformer.num_heads, 8)
+        self.assertEqual(config.model.levels[2].drawing.transformer.num_blocks, 3)
 
 
 if __name__ == "__main__":

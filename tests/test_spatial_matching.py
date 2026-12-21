@@ -9,22 +9,26 @@ from torch import nn
 
 from hatchfinder import Config, HatchFinder, ModelSettings
 from hatchfinder.architecture_transfer import transfer_weights
+from hatchfinder.losses import get_loss
 from hatchfinder.cross_attention import spatial_token_grid
 from hatchfinder.spatial_transformer import SpatialTransformer, _window_attention
 
 
 def small_model(**overrides):
-    settings = dict(
-        drawing_channels=[8, 16], hatch_channels=[8, 16], hatch_pool_sizes=[2, 3],
-        match_dims=[8, 16], match_feature_dims=[4, 8], matcher_channels=[16],
-        drawing_residual_blocks=[0, 0], hatch_residual_blocks=[1, 0],
-        lightweight_matching_levels=[0],
-        cross_attention=dict(hatch_scales=[0.5, 1, 2],
-                             levels=[dict(level=1, num_heads=2, downsample=2, token_budget=16)]),
-        transformers=[dict(level=1, num_heads=2, num_blocks=3, window_size=4, global_downsample=3)],
-        hatch_transformers=[dict(level=1, num_heads=2, downsample=2, min_axis_tokens=3)],
+    settings = ModelSettings(
+        matcher_channels=[16], cross_attention=dict(hatch_scales=[0.5, 1, 2]),
+        levels=[
+            dict(drawing=dict(channels=8, residual_blocks=0), hatch=dict(channels=8, pool_size=2),
+                 matching=dict(dim=8, feature_dim=4, lightweight=True)),
+            dict(drawing=dict(channels=16, residual_blocks=0, transformer=dict(
+                     num_heads=2, num_blocks=3, window_size=4, global_downsample=3)),
+                 hatch=dict(channels=16, pool_size=3, residual_blocks=0,
+                            transformer=dict(num_heads=2, downsample=2, min_axis_tokens=3)),
+                 matching=dict(dim=16, feature_dim=8, initial_gate=1., cross_attention=dict(
+                     num_heads=2, downsample=2, token_budget=16))),
+        ],
     )
-    return HatchFinder(Config(model=ModelSettings(**settings)), device="cpu", **overrides)
+    return HatchFinder(Config(model=settings), device="cpu", **overrides)
 
 
 class MeanTokens(nn.Module):
@@ -47,7 +51,7 @@ class SpatialMatchingTests(unittest.TestCase):
 
     def test_spatial_memory_is_independent_of_global_pool(self):
         first = small_model().eval()
-        second = small_model(hatch_pool_sizes=[1, 1]).eval()
+        second = small_model(levels=[{"hatch": {"pool_size": 1}}] * 2).eval()
         second.hatch_encoder.load_state_dict(first.hatch_encoder.state_dict())
         second.cross_attention.load_state_dict(first.cross_attention.state_dict())
         hatch = torch.rand(1, 3, 7, 41)
@@ -102,7 +106,10 @@ class SpatialMatchingTests(unittest.TestCase):
             self.assertLess(branch(drawing, tokens).abs().max().item(), 1e-25)
 
     def test_singleton_scales_are_deduplicated_and_skip_unused_levels(self):
-        model = small_model(cross_attention=dict(hatch_scales=[0.1, 0.15], levels=[dict(level=0, num_heads=2)]))
+        model = small_model(cross_attention=dict(hatch_scales=[0.1, 0.15]), levels=[
+            {"matching": {"cross_attention": {"num_heads": 2}}},
+            {"matching": {"cross_attention": None}},
+        ])
         hatch = torch.randn(1, 3, 5, 7, requires_grad=True)
         with patch.object(model.hatch_encoder, "forward", wraps=model.hatch_encoder.forward) as encode, \
              patch.object(model.hatch_encoder.blocks[1], "forward", wraps=model.hatch_encoder.blocks[1].forward) as deep:
@@ -126,7 +133,7 @@ class SpatialMatchingTests(unittest.TestCase):
         optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
         logits = model(drawing, mask, hatch)
         self.assertEqual(logits.shape, target.shape)
-        loss, _, _ = model._get_loss(logits, target, mask)
+        loss, _, _ = get_loss(logits, target, mask)
         loss.backward()
         for name, parameter in model.named_parameters():
             self.assertIsNotNone(parameter.grad, name)
@@ -168,8 +175,10 @@ class SpatialMatchingTests(unittest.TestCase):
     def test_transfer_keeps_coarse_block_and_reinitializes_changed_heads(self):
         source = small_model()
         expanded = small_model(
-            transformers=[dict(level=1, num_heads=2, num_blocks=4, window_size=4)],
-            cross_attention=dict(levels=[dict(level=1, num_heads=4, token_budget=16)]),
+            levels=[{}, {
+                "drawing": {"transformer": {"num_blocks": 4}},
+                "matching": {"cross_attention": {"num_heads": 4}},
+            }],
         )
         new_local = expanded.drawing_encoder.transformers["1"].transformer.layers[2].linear1.weight
         before_local = new_local.detach().clone()
@@ -188,10 +197,10 @@ class SpatialMatchingTests(unittest.TestCase):
     def test_invalid_combinations(self):
         for options in (dict(cross_attention=dict(hatch_scales=[])), dict(cross_attention=dict(hatch_scales=[1, 1])),
                         dict(cross_attention=dict(hatch_scales=[float("nan")])),
-                        dict(cross_attention=dict(hatch_scales=[0])), dict(cross_attention=dict(levels=[])),
-                        dict(lightweight_matching_levels=[2]), dict(lightweight_matching_levels=[0, 0]),
-                        dict(cross_attention=dict(levels=[dict(level=1, num_heads=2, token_budget=0)])),
-                        dict(transformers=[dict(level=1, global_downsample=2)]),
-                        dict(transformers=[dict(level=1, window_size=4, num_blocks=1)])):
+                        dict(cross_attention=dict(hatch_scales=[0])),
+                        dict(levels=[{}, {"matching": {"cross_attention": None}}]),
+                        dict(levels=[{}, {"matching": {"cross_attention": {"token_budget": 0}}}]),
+                        dict(levels=[{}, {"drawing": {"transformer": {"window_size": None}}}]),
+                        dict(levels=[{}, {"drawing": {"transformer": {"window_size": 4, "num_blocks": 1}}}])):
             with self.subTest(options=options), self.assertRaises(ValidationError):
                 small_model(**options)

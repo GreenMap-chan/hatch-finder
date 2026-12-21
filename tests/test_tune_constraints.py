@@ -133,12 +133,11 @@ class ConstraintTests(unittest.TestCase):
             search = self.search(grid(dim, 16, 27, step=3), choices(CROSS, {"num_heads": 4}))
         self.assertEqual({p[dim] for p in self.complete(search)[1:]}, {16})
 
-    def test_legacy_heads_follow_the_selected_stage_and_linked_widths(self):
-        drawing, hatch = "model.drawing_channels[0]", "model.hatch_channels[0]"
-        heads = "model.transformers[0].num_heads"
+    def test_heads_follow_the_selected_stage_and_linked_widths(self):
+        drawing, hatch = WIDTH, "model.levels[0].hatch.channels"
+        heads = HEADS
         search = self.search({"paths": [drawing, hatch], "range": {"min": 8, "max": 16}},
-                             choices("model.transformers", [{"level": 1, "num_heads": 4}]),
-                             choices("model.transformers[0].level", 0, 1), grid(heads, 4, 8))
+                             choices(BLOCK, {"num_heads": 4}), grid(heads, 4, 8))
         for p in self.complete(search)[1:]:
             self.assertEqual(p[drawing], p[hatch])
             self.assertIn(p[heads], (4, 8))

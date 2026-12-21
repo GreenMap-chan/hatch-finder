@@ -9,7 +9,6 @@ from PIL import Image
 from pydantic import ValidationError
 
 from hatchfinder import Config, Train, load_config
-from hatchfinder.config import TransformerSettings
 from hatchfinder.freezing import FreezeSchedule
 
 
@@ -45,7 +44,7 @@ class FreezeEpochTests(unittest.TestCase):
                     "".join(json.dumps(dict(row, id=str(i))) + "\n" for i in range(count)), encoding="utf-8"
                 )
             config = load_config(Path(__file__).resolve().parents[1] / "examples" / "smoke_test.yaml")
-            config.model.hatch_transformers = [TransformerSettings(level=2, num_heads=2, dropout=.3, initial_gate=.5)]
+            config.model.levels[2].hatch.transformer = dict(num_heads=2, dropout=.3, initial_gate=.5)
             config.augmentation.enabled = False
             rules = {"hatch_encoder.blocks.0": 0, "hatch_encoder.transformers.2": .8, "hatch_encoder": .5}
             trainer = Train(config, dataset_path=root, output_path=root / "run", freeze_epochs=rules,

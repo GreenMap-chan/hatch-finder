@@ -91,24 +91,10 @@ class HeatmapDecoder(nn.Module):
             hatch_vectors[-1],
         )
 
-        skips = list(reversed(encoder_features[:-1]))
-        match_skips = list(reversed(matching_maps[:-1]))
-        hatch_skips = list(reversed(hatch_vectors[:-1]))
-        match_levels = list(reversed(range(len(matching_maps) - 1)))
-
-        for (
-            block,
-            skip,
-            match,
-            hatch_vector,
-            level,
-        ) in zip(
-            self.blocks,
-            skips,
-            match_skips,
-            hatch_skips,
-            match_levels,
-        ):
+        for block, level in zip(self.blocks, reversed(range(len(matching_maps) - 1)), strict=True):
+            skip = encoder_features[level]
+            match = matching_maps[level]
+            hatch_vector = hatch_vectors[level]
             x = F.interpolate(
                 x,
                 size=skip.shape[-2:],

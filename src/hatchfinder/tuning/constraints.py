@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from math import gcd, isqrt, lcm
 
 from ..config import divisible_width, odd_kernel, supports_window_attention, transformer_width
-from .conditions import ATTENTION, DEPTH, STAGES, TRANSFORMERS
+from .conditions import DEPTH, STAGES
 
 
 @dataclass(frozen=True)
@@ -39,54 +39,22 @@ def _window_rule(block, exists=()):
 def _rules(space):
     yield Rule((("model", "kernel_size"),), odd_kernel, "must be odd")
     depth = space.max_depth
-    if space.legacy:
-        def max_length(path):
-            lengths = [len(space._value(path, {}) or ())]
-            for param in space.parameters:
-                for name in param.paths:
-                    parts = space.parts[name]
-                    if path[:len(parts)] == parts:
-                        for item in param.values or ():
-                            for key in path[len(parts):]:
-                                item = item.get(key) if isinstance(item, dict) else None
-                            if isinstance(item, list):
-                                lengths.append(len(item))
-                    elif parts[:len(path)] == path and isinstance(parts[len(path)], int):
-                        lengths.append(parts[len(path)] + 1)
-            return max(lengths)
-
-        depth = max(max_length(("model", column)) for column in ("drawing_channels", "hatch_channels", "match_dims"))
-        counts = {path: max_length(path) for path in (*TRANSFORMERS, ATTENTION + ("levels",))}
-        for path in TRANSFORMERS:
-            for j in range(counts[path]):
-                yield _window_rule((*path, j))
     for i in range(depth):
         stage = (*STAGES, i)
-        exists = () if space.legacy else ((DEPTH, lambda count, i=i: count > i),)
+        exists = ((DEPTH, lambda count, i=i: count > i),)
         for branch, groups in (("drawing", "group_norm_groups_drawings"), ("hatch", "group_norm_groups_hatchings")):
-            width = ("model", branch + "_channels", i) if space.legacy else (*stage, branch, "channels")
+            width = (*stage, branch, "channels")
             yield Rule((width, ("model", groups)), divisible_width, "channels must be divisible by GroupNorm groups", exists)
-            if not space.legacy:
-                heads = (*stage, branch, "transformer", "num_heads")
-                yield Rule((width, heads), transformer_width, "channels must be divisible by 4 and num_heads", exists)
-                yield _window_rule(heads[:-1], exists)
-        if not space.legacy:
-            match = (*stage, "matching")
-            deepest = ((DEPTH, lambda count, i=i: count == i + 1),)
-            for field in ("enabled", "dim"):
-                yield Rule(((*match, field),), bool, "the deepest level must have an enabled, positive-width matcher", deepest)
-            yield Rule(((*match, "dim"), (*match, "cross_attention", "num_heads")), divisible_width,
-                       "matching dim must be divisible by cross-attention num_heads",
-                       (*exists, (match + ("enabled",), bool)))
-        else:
-            for group, column, test in ((TRANSFORMERS[0], "drawing_channels", transformer_width),
-                                        (TRANSFORMERS[1], "hatch_channels", transformer_width),
-                                        (ATTENTION + ("levels",), "match_dims", divisible_width)):
-                for j in range(counts[group]):
-                    entry = (*group, j)
-                    guards = ((entry + ("level",), lambda level, i=i: level == i),)
-                    yield Rule((("model", column, i), entry + ("num_heads",)), test,
-                               "width must be compatible with the attention heads on this level", guards)
+            heads = (*stage, branch, "transformer", "num_heads")
+            yield Rule((width, heads), transformer_width, "channels must be divisible by 4 and num_heads", exists)
+            yield _window_rule(heads[:-1], exists)
+        match = (*stage, "matching")
+        deepest = ((DEPTH, lambda count, i=i: count == i + 1),)
+        for field in ("enabled", "dim"):
+            yield Rule(((*match, field),), bool, "the deepest level must have an enabled, positive-width matcher", deepest)
+        yield Rule(((*match, "dim"), (*match, "cross_attention", "num_heads")), divisible_width,
+                   "matching dim must be divisible by cross-attention num_heads",
+                   (*exists, (match + ("enabled",), bool)))
 
 
 def _modular_indices(indices, param, modulus, remainder):

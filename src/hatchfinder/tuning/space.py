@@ -12,14 +12,14 @@ import torch
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError, model_validator
 
 from ..config import (
-    Config, ImageAugmentationOverrides, LegacyModelSettings, MatcherChannel, MatchingLevelSettings, ModelLevelSettings,
-    LEGACY_LEVEL_KEYS, StrictModel, load_config,
+    Config, ImageAugmentationOverrides, MatcherChannel, MatchingLevelSettings, ModelLevelSettings,
+    StrictModel, load_config,
 )
 from ..hatch_finder import HatchFinder
 from ..train import Train, UNSET
 from .conditions import (
-    ATTENTION, DEPTH, HAS_ATTENTION, HAS_SHARED_MATCHER, INHERITED_SWITCHES, LEVEL_LISTS, SHARED_MATCHER_CHANNELS, STAGES,
-    TRANSFORMERS, augmentation_key, conditions, effective_value, is_branch, is_matcher_widths, is_matching_switch,
+    DEPTH, HAS_ATTENTION, HAS_SHARED_MATCHER, INHERITED_SWITCHES, SHARED_MATCHER_CHANNELS, STAGES,
+    augmentation_key, conditions, effective_value, is_branch, is_matcher_widths, is_matching_switch,
 )
 from .constraints import ArchitectureConstraints
 
@@ -32,9 +32,6 @@ def value_key(value) -> str:
         if isinstance(item, (list, tuple)):
             return [normalize(v) for v in item]
         if isinstance(item, dict):
-            # Old studies and whole pixel_correlation choices implicitly computed both maps.
-            if "enabled" in item and item.get("compute_maps") is True:
-                item = {k: v for k, v in item.items() if k != "compute_maps"}
             return {k: normalize(v) for k, v in item.items()}
         return item
     return json.dumps(normalize(value), sort_keys=True, allow_nan=False, separators=(",", ":"))
@@ -270,13 +267,11 @@ def _freeze_duration(rules, name):
     return 0.0
 
 
-def _field_adapter(config: Config, parts: tuple, legacy_model=None, max_levels=0):
+def _field_adapter(config: Config, parts: tuple, max_levels=0):
     node, annotation = config, Config
     for i, part in enumerate(parts):
         if node is None and parts[:i] in (("augmentation", "drawing"), ("augmentation", "hatch")):
             node = ImageAugmentationOverrides()
-        if i == 1 and parts[0] == "model" and legacy_model is not None:
-            node = legacy_model
         if node is None and parts[:2] == STAGES:
             # Optional blocks and new levels have a schema even when absent from the baseline.
             inner = get_args(annotation) if get_origin(annotation) in (Union, UnionType) else (annotation,)
@@ -286,6 +281,9 @@ def _field_adapter(config: Config, parts: tuple, legacy_model=None, max_levels=0
         try:
             if len(parts) == 6 and i == 5 and is_matcher_widths(parts) and isinstance(part, int):
                 # The selected list, including an inherited one, determines which indices exist per trial.
+                return TypeAdapter(MatcherChannel)
+            if isinstance(node, MatchingLevelSettings) and i == len(parts) - 1 and part in ("dim", "feature_dim"):
+                # A disabled block may omit widths, but a sampled width must be positive.
                 return TypeAdapter(MatcherChannel)
             if isinstance(node, StrictModel):
                 annotation = type(node).model_fields[part].rebuild_annotation()
@@ -300,9 +298,8 @@ def _field_adapter(config: Config, parts: tuple, legacy_model=None, max_levels=0
                 node = _freeze_duration(node, part)  # training.freeze_epochs is the config's dynamic map.
             elif isinstance(node, (tuple, list)) and isinstance(part, int):
                 annotation = get_args(annotation)[0]
-                if part >= len(node) and (parts[:i] in LEVEL_LISTS or parts[:i] == STAGES and part < max_levels):
-                    # The baseline can disable this list. Its item schema still
-                    # validates child domains before any trial enables the branch.
+                if len(node) <= part < max_levels and parts[:i] == STAGES:
+                    # Validate a new level even when it is absent from the base model.
                     node = annotation.model_construct()
                 else:
                     node = node[part]
@@ -330,13 +327,8 @@ def _matcher_for_switch(index, base, axes, alternatives):
     for field in ("dim", "feature_dim"):
         axis = axes.get(("matching", field))
         if axis is not None:
-            width = axis.first_value()
-            if width == 0:
-                width = max(axis.values) if axis.values is not None else axis.at(axis.size - 1)
-            if width > 0:
-                if not fallback.get(field):
-                    fallback[field] = width
-                continue
+            fallback.setdefault(field, axis.first_value())
+            continue
         elif fallback.get(field):
             continue
         elif alternatives and all(match and match.get(field) for match in alternatives):
@@ -375,11 +367,6 @@ def _new_level_defaults(index: int, axes: dict, can_be_deepest: bool) -> tuple[d
             defaults[()] = max(axes[()].values, key=lambda stage: match_rank(stage["matching"]))
         if ("matching",) in axes:
             defaults[("matching",)] = max(axes[("matching",)].values, key=match_rank)
-        for field in ("dim", "feature_dim"):
-            path = ("matching", field)
-            if defaults.get(path) == 0:
-                axis = axes[path]
-                defaults[path] = max(axis.values) if axis.values is not None else axis.at(axis.size - 1)
 
     for path, value in sorted(defaults.items(), key=lambda entry: len(entry[0])):
         if not path:
@@ -401,10 +388,6 @@ def _new_level_defaults(index: int, axes: dict, can_be_deepest: bool) -> tuple[d
         level = ModelLevelSettings.model_validate(stage)
     except ValidationError as error:
         raise ValueError(f"Invalid new level in tune.parameters: {_field_errors(prefix, error)}") from error
-    if can_be_deepest:
-        for field in ("dim", "feature_dim"):
-            if getattr(level.matching, field) == 0:
-                raise ValueError(f"{prefix}.matching.{field} needs a positive value at the deepest level")
     return level.model_dump(mode="json"), defaults
 
 
@@ -426,25 +409,10 @@ class SearchSpace:
             if not manifest.is_file():
                 raise ValueError(f"missing dataset manifest: {manifest}")
         # In ordinary fine-tuning the saved architecture supplies defaults (including dropout).
-        base, _ = Train._prepare_config(base, UNSET, UNSET, UNSET, {})
+        base = Train._prepare_config(base, UNSET, UNSET, UNSET, {})[0]
         self.base = base.model_dump(mode="json")
-        # An unset backend switch preserves both the snapshot and signature of older studies.
-        self.base["runtime"] = base.runtime.model_dump(mode="json", exclude_none=True)
         self.parameters = settings.parameters
         all_parts = {_parts(p) for parameter in self.parameters for p in parameter.paths}
-        self.legacy = any(p[:3] == ATTENTION + ("levels",) or
-                          (len(p) > 1 and p[0] == "model" and p[1] in LEGACY_LEVEL_KEYS) for p in all_parts)
-        # A complete cross_attention section was also a supported legacy search axis.
-        self.legacy |= any("model.cross_attention" in p.paths and any(
-            isinstance(v, dict) and "levels" in v for v in p.values or []
-        ) for p in self.parameters)
-        if self.legacy and any(p[:2] in (STAGES, DEPTH) for p in all_parts):
-            raise ValueError("use one model level layout within a search space")
-        self.legacy_base = base.model.as_legacy_dict()
-        legacy_model = None
-        if self.legacy:
-            self.base["model"] = self.legacy_base
-            legacy_model = LegacyModelSettings.model_validate(self.legacy_base)
         self.base_depth = len(base.model.levels)
         self.max_depth = self.base_depth
         depth = next((p for p in self.parameters if "model.num_levels" in p.paths), None)
@@ -474,11 +442,11 @@ class SearchSpace:
                         raise ValueError(f"duplicate or overlapping search path: {path}")
                 if (parts[0] == "model" and source and not base.training.load_new_model_config
                         and path != "model.pixel_correlation.compute_maps"):
-                    if not re.fullmatch(r"model\.(?:(?:hatch_transformers|transformers)\[\d+\]|levels\[\d+\]\.(?:drawing|hatch)\.transformer)\.dropout", path):
+                    if not re.fullmatch(r"model\.levels\[\d+\]\.(?:drawing|hatch)\.transformer\.dropout", path):
                         raise ValueError(f"set training.load_new_model_config: true to tune {path} from weights")
                 self.parts[path] = parts
                 if parts != DEPTH:
-                    adapter = _field_adapter(base, parts, legacy_model, self.max_depth)
+                    adapter = _field_adapter(base, parts, self.max_depth)
                     param.check_field(adapter, path, role_gates=self.matching_initial_gates is not None)
                 if parts[:2] == STAGES and len(parts) > 2:
                     stage_axes.setdefault(parts[2], {})[parts[3:]] = param
@@ -511,7 +479,7 @@ class SearchSpace:
             stages = axes[()].values if () in axes else [stages[i] for stages in layouts if i < len(stages)]
             matches = axes[("matching",)].values if ("matching",) in axes else [s.get("matching") for s in stages]
             self._enabled_matchers[i] = _matcher_for_switch(i, _read(self._level_defaults, (i, "matching")), axes, matches)
-        self.guards = {path: tuple(conditions(parts, legacy=self.legacy)) for path, parts in self.parts.items()}
+        self.guards = {path: tuple(conditions(parts)) for path, parts in self.parts.items()}
         self.tunes_augmentation = any(parts[0] == "augmentation" for parts in self.parts.values())
         self.sampling_order, self.model_first_order, self.model_prefix_length = self._sampling_orders()
         self.has_section_choices = any(is_branch(parts) for parts in self.parts.values())
@@ -528,11 +496,11 @@ class SearchSpace:
             controls = [key for path in param.paths for guard in self.guards[path] for key in guard.controls]
             if HAS_ATTENTION in controls:
                 controls.extend((*STAGES, i, "matching", field) for i in range(self.max_depth)
-                                for field in ("cross_attention", "dim", "enabled"))
+                                for field in ("cross_attention", "enabled"))
                 controls.append(DEPTH)
             if HAS_SHARED_MATCHER in controls:
                 controls.extend((*STAGES, level, "matching", field) for level in range(self.max_depth)
-                                for field in ("enabled", "dim", "lightweight", "hidden_channels"))
+                                for field in ("enabled", "lightweight", "hidden_channels"))
                 controls.append(DEPTH)
             if DEPTH in controls:
                 controls.append(STAGES)
@@ -579,8 +547,7 @@ class SearchSpace:
         return {**match, **{k: fallback[k] for k in ("dim", "feature_dim") if not match.get(k)}}
 
     def _trial_gate(self, index, depth, point):
-        parts = (("model", "match_gate_initial_values", index) if self.legacy
-                 else (*STAGES, index, "matching", "initial_gate"))
+        parts = (*STAGES, index, "matching", "initial_gate")
         for n in range(len(parts), 1, -1):
             path = self.names.get(parts[:n])
             if path in point:
@@ -595,15 +562,10 @@ class SearchSpace:
         if self.matching_initial_gates is not None:
             if parts[:2] == STAGES and parts[3:] == ("matching", "initial_gate"):
                 return self._trial_gate(parts[2], self._value(DEPTH, point), point)
-            if parts[:2] == ("model", "match_gate_initial_values"):
-                depth = len(self._stored_value(("model", "match_dims"), point))
-                if len(parts) == 2:
-                    return [self._trial_gate(i, depth, point) for i in range(depth)]
-                return self._trial_gate(parts[2], depth, point)
         if parts == HAS_SHARED_MATCHER:
             for i in range(self._value(DEPTH, point)):
                 match = (*STAGES, i, "matching")
-                if (self._value((*match, "enabled"), point) and self._value((*match, "dim"), point)
+                if (self._value((*match, "enabled"), point)
                         and not self._value((*match, "lightweight"), point)
                         and self._stored_value((*match, "hidden_channels"), point) is None):
                     return True
@@ -630,8 +592,7 @@ class SearchSpace:
             match = self._value(parts[:-1], point)
             if match is None:
                 return False
-            # Legacy dim=0 can itself be tuned back on when no flag is requested.
-            return match.get("enabled", bool(match.get("dim")) if name else True)
+            return match.get("enabled", True)
         for n in range(len(parts), 0, -1):
             if (n == 4 and len(parts) > 4 and parts[:2] == STAGES and parts[3] == "matching"
                     and parts[2] in self._enabled_matchers and self._value((*parts[:4], "enabled"), point)):
@@ -644,7 +605,6 @@ class SearchSpace:
             return len(self._value(STAGES, point))
         if parts == HAS_ATTENTION:
             return any(self._value((*STAGES, i, "matching", "enabled"), point)
-                       and self._value((*STAGES, i, "matching", "dim"), point)
                        and self._value((*STAGES, i, "matching", "cross_attention"), point) is not None
                        for i in range(self._value(DEPTH, point)))
         if parts[:2] == STAGES and len(parts) > 2:
@@ -707,7 +667,7 @@ class SearchSpace:
         signature = {path: effective_value(self.parts[path], value) for path, value in active.items()
                      if self.parts[path][0] != "augmentation" and (not model_only or self.parts[path][0] == "model")}
         sections = [path for path in signature if is_branch(self.parts[path])]
-        resolve_shared = self.tunes_shared_channels and not self.legacy
+        resolve_shared = self.tunes_shared_channels
         if not sections and not resolve_shared and not resolve_augmentation:
             return value_key(signature)
         # Two section alternatives may differ only inside a disabled branch or in
@@ -738,12 +698,11 @@ class SearchSpace:
         def effective(parts, value):
             if isinstance(value, dict):
                 return {k: effective((*parts, k), v) for k, v in value.items()
-                        if all(g.active(controller) for g in conditions((*parts, k), legacy=self.legacy))}
+                        if all(g.active(controller) for g in conditions((*parts, k)))}
             if isinstance(value, list):
                 return [effective((*parts, i), v) for i, v in enumerate(value)]
             return effective_value(parts, value)
 
-        # A legacy dim=0 axis and a null block can produce the same trial.
         for path in active:
             parts = self.parts[path]
             if resolve_shared and (parts[:2] == SHARED_MATCHER_CHANNELS or is_matcher_widths(parts)):
@@ -806,28 +765,16 @@ class SearchSpace:
                 node = node[part]
             node[parts[-1]] = deepcopy(value)
         attention = data["model"]["cross_attention"]
-        if self.legacy:
-            if self.matching_initial_gates is not None:
-                dims = data["model"]["match_dims"]
-                gates = data["model"]["match_gate_initial_values"]
-                for i, width in enumerate(dims):
-                    if width and i < len(gates):
-                        gates[i] = self._trial_gate(i, len(dims), active)
-            has_attention = bool(attention.get("levels"))
-            blocks = [block for levels in TRANSFORMERS for block in _read(data, levels)]
-        else:
-            levels = data["model"]["levels"]
-            for i, stage in enumerate(levels):
-                match = stage.get("matching")
-                if match is not None and "enabled" not in match and match.get("dim") == 0:
-                    stage["matching"] = None
-                elif self.matching_initial_gates is not None and match and match.get("enabled", True):
-                    match["initial_gate"] = self._trial_gate(i, len(levels), active)
-            # Preserve the configured scales when their only block is temporarily disabled.
-            has_attention = any(s.get("matching") is not None and s["matching"].get("cross_attention") is not None
-                                for s in levels)
-            blocks = [s[branch]["transformer"] for s in levels for branch in ("drawing", "hatch")
-                      if s[branch].get("transformer") is not None]
+        levels = data["model"]["levels"]
+        for i, stage in enumerate(levels):
+            match = stage.get("matching")
+            if self.matching_initial_gates is not None and match and match.get("enabled", True):
+                match["initial_gate"] = self._trial_gate(i, len(levels), active)
+        # Preserve the configured scales when their only block is temporarily disabled.
+        has_attention = any(s.get("matching") is not None and s["matching"].get("cross_attention") is not None
+                            for s in levels)
+        blocks = [s[branch]["transformer"] for s in levels for branch in ("drawing", "hatch")
+                  if s[branch].get("transformer") is not None]
         if not has_attention:
             attention["hatch_scales"] = [1.0]
         for block in blocks:

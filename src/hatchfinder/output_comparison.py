@@ -19,7 +19,6 @@ class LightweightMatcher(nn.Module):
 class OutputComparison(nn.Module):
     def __init__(self, config: ModelSettings, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.config = config
 
         self.matchers = nn.ModuleDict({
             str(level): (

@@ -25,6 +25,10 @@ def level(channels):
     }
 
 
+def initial_gates(config):
+    return [level.matching.initial_gate for level in config.model.levels]
+
+
 class ModelLevelTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -54,17 +58,17 @@ class ModelLevelTests(unittest.TestCase):
         for n in (1, 2, 3):
             trial = space.config({depth: n})
             expected = [.3] * (n - 1) + [1.]
-            self.assertEqual(trial.model.match_gate_initial_values, expected)
+            self.assertEqual(initial_gates(trial), expected)
             path = self.root / "trial.yaml"
             save_config(trial, path)
             self.assertNotIn("matching_initial_gates", path.read_text())
             actual = HatchFinder(load_config(path), device="cpu").heatmap_decoder.match_gates
             for i, value in enumerate(expected):
                 self.assertAlmostEqual(actual[str(i)].item(), value)
-        self.assertEqual(space.config({depth: 3, gate: 0.}).model.match_gate_initial_values, [.3, 0., 1.])
+        self.assertEqual(initial_gates(space.config({depth: 3, gate: 0.})), [.3, 0., 1.])
         self.assertEqual(original, self.path.read_bytes())
-        self.assertEqual(load_config(self.path).model.match_gate_initial_values, [1., 1.])
-        self.assertEqual(self.space(*axes).config({depth: 2}).model.match_gate_initial_values, [1., 1.])
+        self.assertEqual(initial_gates(load_config(self.path)), [1., 1.])
+        self.assertEqual(initial_gates(self.space(*axes).config({depth: 2})), [1., 1.])
 
     def test_tuner_uses_explicit_gate_in_section_choices_and_skips_disabled_matching(self):
         depth, block = "model.num_levels", "model.levels[0].matching"
@@ -76,14 +80,14 @@ class ModelLevelTests(unittest.TestCase):
         values = space.parameters[1].values
         self.assertNotIn("initial_gate", values[1])
         self.assertEqual(values[2]["initial_gate"], .01)
-        self.assertEqual(space.config({depth: 1, block: values[1]}).model.match_gate_initial_values, [.8])
-        self.assertEqual(space.config({depth: 2, block: values[2]}).model.match_gate_initial_values, [.01, .8])
+        self.assertEqual(initial_gates(space.config({depth: 1, block: values[1]})), [.8])
+        self.assertEqual(initial_gates(space.config({depth: 2, block: values[2]})), [.01, .8])
         self.assertIsNone(space.config({depth: 2, block: None}).model.levels[0].matching)
         self.assertEqual(space.key({depth: 2, block: values[1]}),
                          space.key({depth: 2, block: {**values[1], "initial_gate": .3}}))
 
-    def test_tuner_gate_rule_resume_signature_and_legacy_gate_axis(self):
-        gate = "model.match_gate_initial_values[0]"
+    def test_tuner_gate_rule_resume_signature_and_gate_axis(self):
+        gate = "model.levels[0].matching.initial_gate"
         settings = TuneSettings(
             base_config=self.path, output_dir=self.root, algorithm="random", devices=["cpu"], max_trials=8,
             parameters=[{"paths": [gate], "values": [0., .3]}],
@@ -93,8 +97,8 @@ class ModelLevelTests(unittest.TestCase):
         tuned = TuneSettings.model_validate({**settings.model_dump(), "matching_initial_gates": rule})
         space = SearchSpace(tuned)
         self.assertNotEqual(original, _signature(tuned, space))
-        self.assertEqual(space.config(space.baseline).model.match_gate_initial_values, [.3, .8])
-        self.assertEqual(space.config({gate: 0.}).model.match_gate_initial_values, [0., .8])
+        self.assertEqual(initial_gates(space.config(space.baseline)), [.3, .8])
+        self.assertEqual(initial_gates(space.config({gate: 0.})), [0., .8])
         for invalid in ({"deepest": 1.}, {**rule, "deepest": float("nan")}):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "matching_initial_gates"):
                 TuneSettings.model_validate({**settings.model_dump(), "matching_initial_gates": invalid})
@@ -135,7 +139,7 @@ class ModelLevelTests(unittest.TestCase):
         overrides = base.with_overrides({"levels": [{"matching": {"hidden_channels": []}}, {}]})
         comparison = HatchFinder(Config(model=overrides)).output_comparison
         self.assertEqual([len(comparison.matchers[k]) for k in ("0", "1")], [1, 3])
-        self.assertEqual(overrides, ModelSettings.model_validate(overrides.as_legacy_dict()))
+        self.assertEqual(overrides, ModelSettings.model_validate(overrides.model_dump()))
         changed = overrides.with_overrides({"matcher_channels": [7, 3]})
         self.assertEqual([changed.matcher_hidden_channels(i) for i in (0, 1)], [[], [7, 3]])
         restored = overrides.with_overrides({"levels": [{"matching": {"hidden_channels": None}}, {}]})
@@ -252,13 +256,13 @@ class ModelLevelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             base.with_overrides({"levels": [{}, {}, {"matching": {"dim": 8}}]})
 
-    def test_nested_config_forward_backward_and_legacy_weights(self):
+    def test_nested_config_forward_backward_and_saved_weights(self):
         config = self.base.model.with_overrides({"levels": [
             {"drawing": {"transformer": {"num_heads": 2}}, "matching": {"lightweight": True}},
             {"matching": {"cross_attention": {"num_heads": 2}}},
         ]})
-        self.assertEqual(config, ModelSettings.model_validate(config.as_legacy_dict()))
-        with self.assertRaisesRegex(ValueError, "either model.levels"):
+        self.assertEqual(config, ModelSettings.model_validate(config.model_dump()))
+        with self.assertRaisesRegex(ValueError, "match_dims"):
             ModelSettings.model_validate({**config.model_dump(), "match_dims": [8, 8]})
         model = HatchFinder(Config(model=config), device="cpu")
         x = (torch.randn(1, 3, 15, 17), torch.ones(1, 1, 15, 17), torch.randn(1, 3, 7, 9))
@@ -266,17 +270,17 @@ class ModelLevelTests(unittest.TestCase):
         y.mean().backward()
         self.assertEqual(y.shape, (1, 1, 15, 17))
         path = self.root / "weights.pt"
-        torch.save({"model_state_dict": model.state_dict(), "model_config": config.as_legacy_dict()}, path)
+        model.save_weights(path)
         restored = HatchFinder(load_model_path=path, device="cpu")
         with torch.no_grad():
             torch.testing.assert_close(restored.eval()(*x), model.eval()(*x), rtol=0, atol=0)
 
-    def test_partial_legacy_python_override_preserves_saved_depth_and_widths(self):
+    def test_partial_python_override_preserves_saved_depth_and_widths(self):
         weights = self.root / "source.pt"
         HatchFinder(self.base).save_weights(weights)
-        config = Config(model=ModelSettings(transformers=[{"level": 1, "num_heads": 4}]),
+        config = Config(model={"levels": [{}, {"drawing": {"transformer": {"num_heads": 4}}}]},
                         training={"load_model_path": weights, "load_new_model_config": True})
-        self.assertEqual(config.model.drawing_channels, [8, 16])
+        self.assertEqual([stage.drawing.channels for stage in config.model.levels], [8, 16])
         self.assertEqual(config.model.levels[1].drawing.transformer.num_heads, 4)
 
     def test_optional_matching_yaml_transfer_and_deepest_requirement(self):
@@ -287,9 +291,9 @@ class ModelLevelTests(unittest.TestCase):
         save_config(Config(model=model), self.path)
         self.assertIn("matching: null", self.path.read_text(encoding="utf-8"))
         self.assertEqual(load_config(self.path).model, model)
-        self.assertEqual(model.match_dims, [0, 8])
+        self.assertEqual(model.levels[1].matching.dim, 8)
         self.assertEqual(model.drawing_match_dim(0), 0)
-        self.assertEqual(model.cross_attention.levels, [])
+        self.assertIsNone(model.levels[1].matching.cross_attention)
 
         weights = self.root / "source.pt"
         source = HatchFinder(self.base)
@@ -311,11 +315,10 @@ class ModelLevelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "deepest matching level"):
             self.base.model.with_overrides({"levels": [{}, {"matching": None}]})
 
-    def test_null_matching_preserves_legacy_predictions_and_encoder_gradients(self):
+    def test_null_matching_preserves_disabled_predictions_and_encoder_gradients(self):
         cfg = self.base.model.with_overrides({"levels": [{"matching": None}, {}]})
         target = HatchFinder(Config(model=cfg), device="cpu").eval()
-        # Older configs could keep nonzero dormant widths and gates for a disabled matcher.
-        old = cfg.with_overrides({"levels": [{"matching": {"dim": 0, "feature_dim": 12, "initial_gate": .37}}, {}]})
+        old = self.base.model.with_overrides({"levels": [{"matching": {"enabled": False, "initial_gate": .37}}, {}]})
         source = HatchFinder(Config(model=old), device="cpu").eval()
         self.assertEqual(set(source.state_dict()), set(target.state_dict()))
         for bank in (target.hatch_projections, target.drawing_projections, target.output_comparison.matchers,
@@ -324,7 +327,7 @@ class ModelLevelTests(unittest.TestCase):
         path = self.root / "model.pt"
         source.save_weights(path)
         target.load_model(path)
-        torch.save({"config": {"model": old.as_legacy_dict()}, "model_state_dict": source.state_dict(),
+        torch.save({"config": {"model": old.model_dump()}, "model_state_dict": source.state_dict(),
                     "epoch": 0, "best_metric": .3, "patience_counter": 0}, path)
         target.load_checkpoint(None, None, path)
         inputs = (torch.randn(1, 3, 15, 17), torch.ones(1, 1, 15, 17), torch.randn(1, 3, 7, 9))
@@ -348,7 +351,6 @@ class ModelLevelTests(unittest.TestCase):
         self.assertFalse(restored.levels[0].matching.enabled)
         self.assertEqual(restored.cross_attention.hatch_scales, [.5, 1.0])
         self.assertEqual(restored.architecture_dict(), plain.architecture_dict())
-        self.assertEqual(restored.as_legacy_dict(), plain.as_legacy_dict())
         again = restored.with_overrides({"levels": [{"matching": {"enabled": True}}, {}]})
         self.assertEqual(again.architecture_dict(), on.architecture_dict())
 
@@ -375,7 +377,7 @@ class ModelLevelTests(unittest.TestCase):
         self.assertFalse(block.enabled)
         block.dim, block.feature_dim = 8, 4
         block.enabled = True
-        with self.assertRaisesRegex(ValueError, "positive dim and feature_dim"):
+        with self.assertRaisesRegex(ValueError, "feature_dim"):
             block.feature_dim = 0
         self.assertEqual(block.feature_dim, 4)
         with self.assertRaisesRegex(ValueError, "deepest matching level"):
@@ -467,34 +469,22 @@ class ModelLevelTests(unittest.TestCase):
         self.assertEqual(chosen.levels[0].hatch.pool_size, 4)
         self.assertEqual(chosen.cross_attention.hatch_scales, [.5, 1.0])
 
-    def test_tuner_equates_null_and_legacy_zero_width_without_losing_enabled_width_choices(self):
-        matching = "model.levels[0].matching"
-        dim = matching + ".dim"
-        dormant = {"dim": 0, "feature_dim": 4}
-        space = self.space({"paths": [matching], "values": [None, dormant]},
-                           {"paths": [dim], "values": [0, 8]})
-        off = {matching: None}
-        zero = {matching: dormant, dim: 0}
-        on = {matching: dormant, dim: 8}
-        self.assertEqual(space.key(off), space.key(zero))
-        self.assertEqual(space.model_key(off), space.model_key(zero))
-        self.assertNotEqual(space.key(off), space.key(on))
-        self.assertIsNone(space.config(zero).model.levels[0].matching)
-        self.assertEqual(space.config(on).model.levels[0].matching.feature_dim, 4)
+    def test_zero_width_is_rejected_in_config_and_search_domains(self):
+        for field in ("dim", "feature_dim"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                self.base.model.with_overrides({"levels": [{"matching": {field: 0}}, {}]})
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                self.space({"paths": ["model.levels[0].matching." + field], "values": [0, 8]})
 
-    def test_unsorted_legacy_modules_restore_optimizer_slots_by_parameter_name(self):
-        source = self.base.model.with_overrides({"transformers": [{"level": 1}, {"level": 0}]})
-        legacy = source.as_legacy_dict()
-        self.assertEqual([x["level"] for x in legacy["transformers"]], [1, 0])
+    def test_multiple_attention_levels_restore_optimizer_slots_by_parameter_name(self):
+        source = self.base.model.with_overrides({"levels": [{"drawing": {"transformer": {}}}] * 2})
         old = HatchFinder(Config(model=source), device="cpu")
-        blocks = old.drawing_encoder.transformers
-        old.drawing_encoder.transformers = torch.nn.ModuleDict({"1": blocks["1"], "0": blocks["0"]})
         old_optimizer = torch.optim.AdamW(old.parameters())
         for i, p in enumerate(old.parameters(), start=1):
             p.grad = torch.full_like(p, i / 100)
         old_optimizer.step()
         path = self.root / "old.pt"
-        torch.save({"config": {"model": legacy}, "model_state_dict": old.state_dict(),
+        torch.save({"config": {"model": source.model_dump()}, "model_state_dict": old.state_dict(),
                     "optimizer_state_dict": old_optimizer.state_dict(), "epoch": 1,
                     "best_metric": .3, "patience_counter": 0}, path)
         new = HatchFinder(load_model_path=path, device="cpu")
@@ -557,7 +547,7 @@ class ModelLevelTests(unittest.TestCase):
         dim = stage + ".matching.dim"
         depth = {"paths": ["model.num_levels"], "values": [2, 3]}
         options = {"paths": [stage], "values": [{**level(8), "matching": None}, level(16)]}
-        width = {"paths": [dim], "values": [0, 4]}
+        width = {"paths": [dim], "values": [4, 12]}
         space = self.space(width, options, depth)
         point = space.project({"model.num_levels": 3}, in_domain=True)
         self.assertEqual(point[stage]["drawing"]["channels"], 16)
@@ -597,8 +587,9 @@ class ModelLevelTests(unittest.TestCase):
                            {"paths": [stages], "values": [short, long]})
         self.assertEqual(space.key({stages: short, width: 4}), space.key({stages: short}))
         self.assertEqual(space.config({stages: long, width: 4}).model.levels[2].hatch.pool_size, 4)
-        with self.assertRaisesRegex(ValueError, "unknown parameter"):
-            self.space({"paths": ["model.levels[5].drawing.channels"], "values": [8]})
+        for path in ("drawing.channels", "matching.dim", "matching.feature_dim"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "unknown parameter"):
+                self.space({"paths": [f"model.levels[5].{path}"], "values": [8]})
 
 
 if __name__ == "__main__":

@@ -4,52 +4,47 @@ import unittest
 import torch
 from pydantic import ValidationError
 
-from hatchfinder import Config, CrossAttentionSettings, HatchFinder, ModelSettings
+from hatchfinder import Config, CrossAttentionBlockSettings, HatchFinder, ModelSettings
 from hatchfinder.cross_attention import CrossAttention
 
 
 class CrossAttentionTests(unittest.TestCase):
     def config(self, enabled=True):
-        levels = [{"level": 0, "num_heads": 2}, {"level": 1, "num_heads": 4, "downsample": 2}]
-        return Config(model=ModelSettings(
-            drawing_channels=[8, 16], hatch_channels=[16, 8],
-            hatch_pool_sizes=[2, 3], match_dims=[8, 16],
-            match_feature_dims=[4, 8], matcher_channels=[8],
-            drawing_residual_blocks=[0, 0], hatch_residual_blocks=[0, 0],
-            cross_attention={"levels": levels if enabled else []},
-        ))
+        return Config(model=ModelSettings(matcher_channels=[8], levels=[
+            dict(drawing=dict(channels=8, residual_blocks=0), hatch=dict(channels=16, residual_blocks=0, pool_size=2),
+                 matching=dict(dim=8, feature_dim=4, cross_attention=dict(num_heads=2) if enabled else None)),
+            dict(drawing=dict(channels=16, residual_blocks=0), hatch=dict(channels=8, residual_blocks=0, pool_size=3),
+                 matching=dict(dim=16, feature_dim=8, initial_gate=1.0,
+                               cross_attention=dict(num_heads=4, downsample=2) if enabled else None)),
+        ]))
 
     def inputs(self):
         return torch.rand(2, 3, 17, 23), torch.ones(2, 1, 17, 23), torch.rand(2, 3, 9, 13)
 
     def test_scales_are_shared_and_blocks_serialize_on_their_level(self):
         scales = [0.5, 1.0, 2.0]
-        levels = [{"level": 2, "token_budget": 16}]
-        nested = ModelSettings(cross_attention={"hatch_scales": scales, "levels": levels})
-        legacy = ModelSettings(hatch_scales=scales, cross_attention=levels)
-        self.assertEqual(legacy, nested)
-        data = legacy.model_dump(mode="json")
+        model = ModelSettings().with_overrides({
+            "levels": [{}, {}, {"matching": {"cross_attention": {"token_budget": 16}}}],
+            "cross_attention": {"hatch_scales": scales},
+        })
+        data = model.model_dump(mode="json")
         self.assertNotIn("hatch_scales", data)
         self.assertEqual(data["cross_attention"]["hatch_scales"], scales)
         self.assertEqual(data["cross_attention"], {"hatch_scales": scales})
         self.assertEqual(data["levels"][2]["matching"]["cross_attention"]["token_budget"], 16)
-        self.assertEqual(ModelSettings(cross_attention=[]), ModelSettings(cross_attention={"levels": []}))
-        with self.assertRaisesRegex(ValidationError, "Conflicting"):
-            ModelSettings(hatch_scales=[1.0], cross_attention=data["cross_attention"])
+        self.assertEqual(ModelSettings.model_validate(data), model)
         with self.assertRaises(ValidationError):
-            ModelSettings(cross_attention={"levels": levels, "token_budget": 16})
+            ModelSettings(cross_attention={"levels": [{"level": 2}]})
+        with self.assertRaises(ValidationError):
+            ModelSettings(cross_attention={"token_budget": 16})
 
     def test_invalid_settings(self):
-        for item in ({"level": -1}, {"level": 3}, {"level": 2, "num_heads": 3},
-                     {"level": 2, "num_heads": 0}, {"level": 2, "downsample": 0},
-                     {"level": 2, "dropout": 1.1}, {"level": 2, "initial_gate": float("nan")},
-                     {"level": 2, "num_head": 8}):
+        for item in ({"level": 2}, {"num_heads": 3}, {"num_heads": 0}, {"downsample": 0},
+                     {"dropout": 1.1}, {"initial_gate": float("nan")}, {"num_head": 8}):
             with self.subTest(item=item), self.assertRaises(ValidationError):
-                ModelSettings(cross_attention=[item])
-        with self.assertRaisesRegex(ValidationError, "duplicate"):
-            ModelSettings(cross_attention=[{"level": 2}, {"level": 2}])
-        with self.assertRaisesRegex(ValidationError, "enabled matching"):
-            ModelSettings(match_dims=[0, 128, 256], cross_attention=[{"level": 0}])
+                ModelSettings().with_overrides({"levels": [{}, {}, {"matching": {"cross_attention": item}}]})
+        with self.assertRaisesRegex(ValidationError, "require a level"):
+            ModelSettings(cross_attention={"hatch_scales": [.5, 1.]})
 
     def test_forward_gradients_and_zero_gate(self):
         torch.manual_seed(31)
@@ -74,8 +69,8 @@ class CrossAttentionTests(unittest.TestCase):
 
     def test_local_context_depends_on_hatch_and_handles_tiny_queries(self):
         torch.manual_seed(12)
-        branch = CrossAttention(8, 8, 4, CrossAttentionSettings(
-            level=0, num_heads=2, downsample=4, initial_gate=1,
+        branch = CrossAttention(8, 8, 4, CrossAttentionBlockSettings(
+            num_heads=2, downsample=4, initial_gate=1,
         )).eval()
         drawing, hatch = torch.rand(2, 8, 1, 3), torch.rand(2, 8, 2, 2)
         first = branch(drawing, hatch)
@@ -83,17 +78,12 @@ class CrossAttentionTests(unittest.TestCase):
         self.assertEqual(first.shape, (2, 4, 1, 3))
         self.assertFalse(torch.allclose(first, second))
 
-    def test_model_roundtrip_and_legacy_formats(self):
+    def test_model_roundtrip_weights_checkpoint_and_state_dict(self):
         inputs = self.inputs()
         for enabled in (False, True):
             original = HatchFinder(self.config(enabled), device="cpu").eval()
-            config = original.config.model.as_legacy_dict()
-            if enabled:
-                # The previous checkpoint format stored scales beside the per-level list.
-                attention = config["cross_attention"]
-                config["hatch_scales"] = attention["hatch_scales"]
-                config["cross_attention"] = attention["levels"]
-            else:
+            config = original.config.model.model_dump()
+            if not enabled:
                 del config["cross_attention"]
                 self.assertFalse(any(k.startswith("cross_attention.") for k in original.state_dict()))
             payloads = [
@@ -136,12 +126,12 @@ class CrossAttentionTests(unittest.TestCase):
     def test_load_weights_allows_new_dropout_but_checks_token_budget(self):
         original = HatchFinder(self.config(), device="cpu")
         other = self.config()
-        other.model.cross_attention.levels[0].dropout = 0.25
+        other.model.levels[0].matching.cross_attention.dropout = 0.25
         with io.BytesIO() as buffer:
             original.save_weights(buffer)
             buffer.seek(0)
             HatchFinder(other, device="cpu").load_model(buffer)
-            other.model.cross_attention.levels[0].token_budget = 8
+            other.model.levels[0].matching.cross_attention.token_budget = 8
             buffer.seek(0)
             with self.assertRaisesRegex(ValueError, "configuration does not match"):
                 HatchFinder(other, device="cpu").load_model(buffer)

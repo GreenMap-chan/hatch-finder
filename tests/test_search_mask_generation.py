@@ -228,19 +228,19 @@ class SearchMaskGenerationTests(unittest.TestCase):
         cfg = Config(training={"checkpoint_path": checkpoint}, data={"search_mask_generation": {
             "negative_fraction": .2,
         }})
-        resumed, changed = Train._prepare_config(cfg, UNSET, self.root, UNSET, {})
+        resumed, changed, _ = Train._prepare_config(cfg, UNSET, self.root, UNSET, {})
         self.assertFalse(changed)
         settings = resumed.data.search_mask_generation
         self.assertTrue(settings.enabled)
         self.assertEqual((settings.negative_fraction, settings.min_positive_pixels), (.2, 7))
-        inherited, changed = Train._prepare_config(Config(training={"checkpoint_path": checkpoint}),
+        inherited, changed, _ = Train._prepare_config(Config(training={"checkpoint_path": checkpoint}),
                                                    UNSET, self.root, UNSET, {})
         self.assertFalse(changed)
         self.assertEqual(inherited.data.search_mask_generation, saved.data.search_mask_generation)
         cfg.data.search_mask_generation.min_positive_pixels = 11
-        _, changed = Train._prepare_config(cfg, UNSET, self.root, UNSET, {})
+        _, changed, _ = Train._prepare_config(cfg, UNSET, self.root, UNSET, {})
         self.assertTrue(changed)
         Image.new("L", self.size, 255).save(self.root / "saved.png")
         self.manifest("valid", [dict(self.rows[1], search_mask="saved.png")])
-        _, changed = Train._prepare_config(cfg, UNSET, self.root, UNSET, {})
+        _, changed, _ = Train._prepare_config(cfg, UNSET, self.root, UNSET, {})
         self.assertFalse(changed)
