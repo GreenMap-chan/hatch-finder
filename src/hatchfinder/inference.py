@@ -44,7 +44,7 @@ class FeatureCache:
         return features
 
 
-def _feature_context(device: torch.device):
+def _feature_context(device: torch.device, cudnn_sdp: bool | None):
     # Inspect the active scope so an external autocast works just like precision=.
     if hasattr(torch, "get_autocast_dtype"):
         dtype = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else None
@@ -52,8 +52,11 @@ def _feature_context(device: torch.device):
         dtype = torch.get_autocast_cpu_dtype() if torch.is_autocast_cpu_enabled() else None
     else:
         dtype = torch.get_autocast_gpu_dtype() if torch.is_autocast_enabled() else None
-    stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
-    return device, dtype, stream
+    if device.type != "cuda":
+        return device, dtype
+    if cudnn_sdp is None and hasattr(torch.backends.cuda, "cudnn_sdp_enabled"):
+        cudnn_sdp = torch.backends.cuda.cudnn_sdp_enabled()
+    return device, dtype, torch.cuda.current_stream(device).cuda_stream, cudnn_sdp
 
 
 def _autocast_context(device: torch.device, precision: InferencePrecision | None):
@@ -94,6 +97,7 @@ def infer(
     precision: InferencePrecision | None = None,
     drawing_key: Hashable | None = None,
     hatch_key: Hashable | None = None,
+    compute_pixel_correlation: bool | None = None,
 ) -> torch.Tensor:
     autocast = _autocast_context(model.device, precision)
     model.eval()
@@ -120,15 +124,17 @@ def infer(
             model_drawing = F.pad(drawing_tensor, padding, value=1.0)
             model_mask = F.pad(mask_tensor, padding, value=0.0)
         with autocast:
-            if drawing_key is None and hatch_key is None:
-                logits = model(model_drawing, model_mask, hatch_tensor)
-            else:
-                context = _feature_context(model_drawing.device)
+            forward_kwargs = {}
+            if compute_pixel_correlation is not None:
+                forward_kwargs["compute_pixel_correlation"] = compute_pixel_correlation
+            if drawing_key is not None or hatch_key is not None:
+                context = _feature_context(model_drawing.device, model.config.runtime.enable_cudnn_sdp)
                 if drawing_key is not None:
                     drawing_key = (drawing_key, drawing.size, scaled_drawing.size, padding, context)
                 if hatch_key is not None:
                     hatch_key = (hatch_key, hatch.size, hatch_tensor.shape[-2:], context)
-                logits = model(model_drawing, model_mask, hatch_tensor, _feature_keys=(drawing_key, hatch_key))
+                forward_kwargs["_feature_keys"] = (drawing_key, hatch_key)
+            logits = model(model_drawing, model_mask, hatch_tensor, **forward_kwargs)
         if any(padding):
             left, _, top, _ = padding
             logits = logits[..., top:top + scaled_drawing.height, left:left + scaled_drawing.width]

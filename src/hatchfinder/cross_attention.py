@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .config import CrossAttentionSettings
+from .config import CrossAttentionBlockSettings
 
 
 def spatial_token_grid(height: int, width: int, budget: int) -> tuple[int, int]:
@@ -29,7 +29,7 @@ class CrossAttention(nn.Module):
         hatch_channels: int,
         match_dim: int,
         output_dim: int,
-        settings: CrossAttentionSettings,
+        settings: CrossAttentionBlockSettings,
         multiscale: bool = False,
     ):
         super().__init__()

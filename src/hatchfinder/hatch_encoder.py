@@ -17,7 +17,8 @@ class HatchEncoder(nn.Module):
 
         in_channels = 3
 
-        for i, out_channels in enumerate(config.hatch_channels):
+        for i, stage in enumerate(config.levels):
+            out_channels = stage.hatch.channels
             layers = [
                 nn.Conv2d(
                     in_channels=in_channels,
@@ -46,7 +47,7 @@ class HatchEncoder(nn.Module):
                 nn.GELU(),
             ]
 
-            for _ in range(config.hatch_residual_blocks[i]):
+            for _ in range(stage.hatch.residual_blocks):
                 layers.append(
                     ResidualBlock(
                         channels=out_channels,
@@ -58,11 +59,12 @@ class HatchEncoder(nn.Module):
             self.blocks.append(nn.Sequential(*layers))
             in_channels = out_channels
 
-        for settings in config.hatch_transformers:
-            self.transformers[str(settings.level)] = SpatialTransformer(
-                channels=config.hatch_channels[settings.level],
-                **settings.model_dump(exclude={"level"}),
-            )
+        for level, stage in enumerate(config.levels):
+            if stage.hatch.transformer is not None:
+                self.transformers[str(level)] = SpatialTransformer(
+                    channels=stage.hatch.channels,
+                    **stage.hatch.transformer.model_dump(exclude={"level"}),
+                )
 
     def forward(self, hatch: torch.Tensor, *, last_level: int | None = None):
         features = []

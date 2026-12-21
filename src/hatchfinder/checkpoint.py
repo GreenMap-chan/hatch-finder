@@ -49,12 +49,26 @@ def restore_training_checkpoint(model, optimizer, scheduler, path, *, include_pr
     checkpoint_config = checkpoint.get("config")
     if checkpoint_config is not None:
         saved_model = ModelSettings.model_validate(checkpoint_config.get("model"))
-        if saved_model != model.config.model:
+        if saved_model.architecture_dict() != model.config.model.architecture_dict():
             raise ValueError("Checkpoint model configuration does not match the current config")
 
     model.load_state_dict(checkpoint["model_state_dict"])
     if optimizer:
-        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        state = checkpoint["optimizer_state_dict"]
+        if checkpoint_config and "levels" not in checkpoint_config.get("model", {}):
+            # Old YAML could register attention modules in any order. Adam slots
+            # are positional, while model weights have names. Align the original
+            # training groups to the new shallow-to-deep registration order.
+            named = dict(model.named_parameters())
+            names_by_id = {id(p): name for name, p in named.items()}
+            saved_order = {name: i for i, name in enumerate(checkpoint["model_state_dict"])}
+            for old, current in zip(state["param_groups"], optimizer.param_groups):
+                names = [names_by_id.get(id(p)) for p in current["params"]]
+                members = set(names)
+                if names == [name for name in named if name in members] and len(old["params"]) == len(names):
+                    ids = dict(zip(sorted(names, key=saved_order.__getitem__), old["params"]))
+                    old["params"] = [ids[name] for name in names]
+        optimizer.load_state_dict(state)
     if scheduler:
         scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
     progress = checkpoint.get("epoch_progress")
@@ -87,14 +101,16 @@ def load_model(model, path: Path):
     data = torch.load(path, map_location=model.device, weights_only=True)
     saved_model = model_config_from_pt_data(data)
     if saved_model is not None:
-        # Dropout can change for fine-tuning without changing the saved weights.
-        exclude_dropout = {
-            "transformers": {"__all__": {"dropout"}},
-            "hatch_transformers": {"__all__": {"dropout"}},
-            "cross_attention": {"levels": {"__all__": {"dropout"}}},
+        # These options can change for fine-tuning without changing the saved weights.
+        runtime_options = {
+            "pixel_correlation": {"compute_maps"},
+            "levels": {"__all__": {
+                "drawing": {"transformer": {"dropout"}}, "hatch": {"transformer": {"dropout"}},
+                "matching": {"cross_attention": {"dropout"}},
+            }},
         }
-        if saved_model.model_dump(exclude=exclude_dropout) != model.config.model.model_dump(
-            exclude=exclude_dropout
+        if saved_model.architecture_dict(exclude=runtime_options) != model.config.model.architecture_dict(
+            exclude=runtime_options
         ):
             raise ValueError("Weights model configuration does not match the current model")
     model.load_state_dict(model._get_model_state_dict(data))

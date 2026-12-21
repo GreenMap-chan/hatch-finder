@@ -1,0 +1,51 @@
+tune:
+  base_config: ./full_config.yaml   # Replace with the config for your training run.
+  output_dir: ../runs/tuning
+  algorithm: coordinate             # coordinate, random, evolution, tpe
+  devices: [0, 1]                   # CUDA indices visible to this process, or [cpu].
+  max_trials: 32                    # Completed trials across all devices. Use null for no completion limit.
+  max_attempts: 40                  # Started trials, including failures. null uses ceil(1.25 * max_trials).
+                                    # Set both limits to null to search until interrupted or out of candidates.
+  max_model_parameters: 30000000    # Inclusive cap on model parameters. Use null to disable.
+  seed: 42                          # Search seed. Training uses the seed in base_config.
+  resume: true
+  # Applied to active matchers at the depth selected for each trial.
+  # An explicit initial_gate in a search parameter takes precedence.
+  matching_initial_gates:
+    intermediate: 0.01
+    deepest: 1.0
+  parameters:
+    - paths: [model.num_levels]
+      range: {min: 2, max: 4}
+    # Define the fourth level for trials that select it. A single value fixes a field.
+    - paths: ["model.levels[3].drawing.channels", "model.levels[3].hatch.channels", "model.levels[3].matching.dim"]
+      values: [128]
+    - paths: ["model.levels[3].hatch.pool_size"]
+      values: [4]
+    - paths: ["model.levels[3].matching.feature_dim"]
+      values: [16, 32]
+    - paths: [training.learning_rate]
+      values: [0.0003, 0.0004, 0.0005]
+      # Stepped range for all algorithms
+      # range: {min: 0.0002, max: 0.0005, step: 0.00005}
+      # Continuous range for random, evolution and TPE
+      # range: {min: 0.0001, max: 0.001, scale: log}
+    - paths:
+        - training.freeze_epochs.drawing_encoder
+        - training.freeze_epochs.hatch_encoder
+      values: [0, 1, 2]
+    - paths: [training.warmup_epochs]
+      values: [1, 2, 3]
+
+  coordinate:
+    min_delta: 0.0
+  evolution:
+    population_size: 6                # Number of successful in-domain trials to keep as parents.
+    crossover_alpha: 0.2             # Extend the interval between parents by 20% at each end.
+    mutation_probability: 0.3        # Per active parameter. Zero allows crossover alone.
+    random_mutation_probability: 0.2 # Fraction of numeric mutations sampled across the full domain.
+    mutation_sigma_start: 0.2        # Local standard deviation as a fraction of the domain width.
+    mutation_sigma_end: 0.1
+    mutation_decay_trials: 300       # Successful in-domain trials after the initial population.
+  tpe:
+    startup_trials: 6

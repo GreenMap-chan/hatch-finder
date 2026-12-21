@@ -8,8 +8,9 @@ from unittest.mock import patch
 import torch
 from PIL import Image
 
-from hatchfinder import HatchFinder, Train, load_config
+from hatchfinder import Config, HatchFinder, Train, load_config
 from hatchfinder.config import DataSettings, ModelSettings, TransformerSettings, config_from_pt_data
+from hatchfinder.train import UNSET
 
 
 class FineTuningDropoutTests(unittest.TestCase):
@@ -93,6 +94,18 @@ class FineTuningDropoutTests(unittest.TestCase):
 
 
 class TrainingCheckpointTests(unittest.TestCase):
+    def test_resume_inherits_or_overrides_cudnn_sdp_independently_of_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "last.pt"
+            torch.save({"config": {"runtime": {"device": "cuda", "enable_cudnn_sdp": False}}}, path)
+            for runtime, expected in (({}, False), ({"enable_cudnn_sdp": True}, True),
+                                      ({"enable_cudnn_sdp": None}, None)):
+                with self.subTest(runtime=runtime):
+                    config = Config(runtime=runtime, training={"checkpoint_path": path})
+                    resumed, _ = Train._prepare_config(config, UNSET, UNSET, "cpu", {})
+                    self.assertIs(resumed.runtime.enable_cudnn_sdp, expected)
+                    self.assertEqual(resumed.runtime.device, "cpu")
+
     def test_legacy_padding_setting_is_ignored_in_yaml_and_checkpoints(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "legacy.yaml"

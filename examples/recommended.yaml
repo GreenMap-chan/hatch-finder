@@ -1,80 +1,111 @@
-# Recommended starting point for training on your own dataset.
-# Tune training settings for your data and hardware.
+# Fine-tuning preset for HatchFinder 17M Base v1.0.
+# Download hatchfinder-17m-base-v1.0.pt from https://huggingface.co/GreenMap/hatch-finder-base
+# Set training.load_model_path relative to this YAML file or pass load_model_path to Train.
+# For random initialization, leave the path unset and use freeze_epochs: {}.
 model:
+  levels:
+    - drawing:
+        channels: 80
+        residual_blocks: 0
+      hatch:
+        channels: 64
+        residual_blocks: 1
+        pool_size: 2
+      matching:
+        enabled: false
+        dim: 64
+        feature_dim: 16
+        initial_gate: 0.3
+        lightweight: true
+
+    - drawing:
+        channels: 144
+        residual_blocks: 1
+        transformer:
+          num_heads: 8
+          num_blocks: 4
+          downsample: 2
+          window_size: 14
+          global_downsample: 4
+          mlp_ratio: 8.0
+          dropout: 0.0
+          initial_gate: 0.02
+      hatch:
+        channels: 120
+        residual_blocks: 2
+        pool_size: 5
+        transformer:
+          num_heads: 8
+          num_blocks: 4
+          downsample: 2
+          min_axis_tokens: 6
+          window_size: 14
+          mlp_ratio: 4.0
+          dropout: 0.1
+          initial_gate: 0.02
+      matching:
+        enabled: true
+        dim: 116
+        feature_dim: 23
+        initial_gate: 0.3
+        lightweight: true
+
+    - drawing:
+        channels: 240
+        residual_blocks: 1
+        transformer:
+          num_heads: 8
+          num_blocks: 3
+          downsample: 2
+          window_size: 14
+          global_downsample: 4
+          mlp_ratio: 8.0
+          dropout: 0.0
+          initial_gate: 0.02
+      hatch:
+        channels: 320
+        residual_blocks: 1
+        pool_size: 6
+      matching:
+        enabled: true
+        dim: 279
+        feature_dim: 41
+        hidden_channels: [192, 96]
+        initial_gate: 1.0
+        lightweight: false
+
+  matcher_channels: [256, 128]
   pixel_correlation:
     enabled: true
+    compute_maps: true
     hidden_channels: 32
     downsample: 2
-  drawing_channels: [64, 128, 256]
-  hatch_channels: [64, 128, 256]
-  hatch_pool_sizes: [2, 4, 6]
-
-  match_dims: [64, 128, 256]
-  match_feature_dims: [16, 24, 32]
-  match_gate_initial_values: [0.3, 0.3, 1.0]
-  matcher_channels: [256, 128]
-  lightweight_matching_levels: [0]
-
-  drawing_residual_blocks: [1, 1, 1]
-  hatch_residual_blocks: [1, 1, 1]
-
   group_norm_groups_drawings: 8
   group_norm_groups_hatchings: 8
-
   kernel_size: 3
   downsample_stride: 2
-
   cross_attention:
-    hatch_scales: [0.5, 1.0, 2.0]
-    levels:
-      - level: 1
-        num_heads: 4
-        downsample: 2
-        token_budget: 16
-        dropout: 0.0
-        initial_gate: 0.01
-      - level: 2
-        num_heads: 4
-        downsample: 2
-        token_budget: 36
-        dropout: 0.0
-        initial_gate: 0.01
-
-  transformers:
-    - level: 2
-      num_heads: 8
-      num_blocks: 5
-      downsample: 2
-      window_size: 14
-      global_downsample: 4
-      mlp_ratio: 8.0
-      dropout: 0.0
-      initial_gate: 0.02
-
-  hatch_transformers:
-    - level: 2
-      num_heads: 8
-      num_blocks: 5
-      downsample: 2
-      min_axis_tokens: 6
-      mlp_ratio: 8.0
-      dropout: 0.1
-      initial_gate: 0.02
+    hatch_scales: [1.0]
 
 training:
   pixel_correlation_lr_multiplier: 1.0
-  learning_rate: 0.0001
+  learning_rate: 0.0006
   weight_decay: 0.01
   loss: bce_dice
-  epochs: 60
+  epochs: 30
+  validation_interval: 0.5
+  freeze_epochs:
+    drawing_encoder: 2
+    hatch_encoder: 2
 
   batch_size: 1
   gradient_accumulation_steps: 16
-  patience: 20
+  max_consecutive_skipped_updates: 2
+  patience: 30
   num_workers: 4
 
   metric: val_loss
-  warmup_epochs: 1
+  warmup_epochs: 3
 
   max_grad_norm: 50.0
   seed: 42
@@ -82,10 +113,24 @@ training:
   eta_min: 0.000001
   load_model_path: null
   checkpoint_path: null
+  load_new_model_config: false
 
 data:
   dataset: null  # Set in your local YAML or pass dataset_path to Train.
+  imgsz: 896
+  rect: false
   load_dataset_examples: 16
+  search_mask_generation:
+    enabled: true
+    negative_fraction: 0.20
+    outside_window_share_of_negatives: 0.50
+    min_margin_fraction: 0.08
+    area_fraction_min: 0.5
+    area_fraction_max: 1.0
+    aspect_ratio_min: 0.5
+    aspect_ratio_max: 2.0
+    min_positive_pixels: 32
+    full_tile_probability: 0.0
 
 output:
   directory: null  # Set in your local YAML or pass output_path to Train.
@@ -94,6 +139,7 @@ output:
 
 runtime:
   device: auto
+  enable_cudnn_sdp: false
 
 augmentation:
   enabled: true
@@ -102,14 +148,7 @@ augmentation:
 
   horizontal_flip_probability: 0.5
   vertical_flip_probability: 0.5
-
   rotate_90_probability: 0.75
-
-  affine_probability: 0.5
-  affine_angle_degrees: 2.0
-  affine_translate_percent: 0.02
-  affine_scale_min: 0.95
-  affine_scale_max: 1.05
 
   brightness_probability: 0.0
   brightness_min: 0.9
@@ -123,11 +162,49 @@ augmentation:
   gamma_min: 0.9
   gamma_max: 1.1
 
-  blur_probability: 0.15
-  blur_kernel_size: 5
-  blur_sigma_min: 0.1
-  blur_sigma_max: 0.9
+  color_overlay_probability: 0.15
+  color_overlay_alpha_min: 0.02
+  color_overlay_alpha_max: 0.15
 
-  noise_probability: 0.2
-  noise_std_min: 0.002
-  noise_std_max: 0.03
+  drawing:
+    resize_probability: 0.5
+    resize_scale_min: 0.95
+    resize_scale_max: 1.05
+    resize_interpolation: random
+
+    affine_probability: 0.3
+    affine_angle_degrees: 2.0
+    affine_translate_percent: 0.02
+    affine_scale_min: 0.95
+    affine_scale_max: 1.05
+
+    blur_probability: 0.05
+    blur_kernel_size: 5
+    blur_sigma_min: 0.1
+    blur_sigma_max: 0.7
+
+    noise_probability: 0.1
+    noise_std_min: 0.002
+    noise_std_max: 0.02
+
+  hatch:
+    resize_probability: 0.8
+    resize_scale_min: 0.5
+    resize_scale_max: 1.5
+    resize_min_side: 18
+    resize_interpolation: random
+
+    affine_probability: 0.3
+    affine_angle_degrees: 2.0
+    affine_translate_percent: 0.02
+    affine_scale_min: 0.95
+    affine_scale_max: 1.05
+
+    blur_probability: 0.05
+    blur_kernel_size: 5
+    blur_sigma_min: 0.01
+    blur_sigma_max: 0.3
+
+    noise_probability: 0.1
+    noise_std_min: 0.0001
+    noise_std_max: 0.005

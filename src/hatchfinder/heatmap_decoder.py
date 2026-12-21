@@ -9,22 +9,21 @@ from .config import ModelSettings
 class HeatmapDecoder(nn.Module):
     def __init__(self, config: ModelSettings):
         super().__init__()
-        encoder_channels = config.drawing_channels
-        # Например encoder_channels = [32, 64, 128]
+        encoder_channels = [stage.drawing.channels for stage in config.levels]
+        deepest = config.levels[-1].enabled_matching
+        if deepest is None:
+            raise ValueError("the deepest matching level must be enabled")
 
         self.input_projection = nn.Conv2d(
-            config.match_feature_dims[-1],
+            deepest.feature_dim,
             encoder_channels[-1],
             kernel_size=1,
         )
 
         self.blocks = nn.ModuleList()
         self.match_gates = nn.ParameterDict({
-            str(level): nn.Parameter(torch.tensor(
-                config.match_gate_initial_values[level],
-            ))
-            for level, match_dim in enumerate(config.match_dims)
-            if match_dim > 0
+            str(level): nn.Parameter(torch.tensor(match.initial_gate))
+            for level, stage in enumerate(config.levels) if (match := stage.enabled_matching) is not None
         })
 
         current_channels = encoder_channels[-1]
@@ -33,11 +32,8 @@ class HeatmapDecoder(nn.Module):
 
         for skip_channels in reversed(encoder_channels[:-1]):
             level = len(encoder_channels) - len(self.blocks) - 2
-            match_channels = (
-                config.match_feature_dims[level]
-                if config.match_dims[level] > 0
-                else 0
-            )
+            match = config.levels[level].enabled_matching
+            match_channels = match.feature_dim if match is not None else 0
             block = nn.Sequential(
                 nn.Conv2d(
                     current_channels + skip_channels + match_channels,
@@ -58,9 +54,9 @@ class HeatmapDecoder(nn.Module):
 
             self.blocks.append(block)
 
-            if config.match_dims[level] > 0:
+            if match is not None:
                 self.films[str(level)] = FiLM(
-                    condition_dim=config.match_dims[level],
+                    condition_dim=match.dim,
                     channels=skip_channels,
                 )
 
@@ -73,7 +69,7 @@ class HeatmapDecoder(nn.Module):
         )
 
         self.input_film = FiLM(
-            condition_dim=config.match_dims[-1],
+            condition_dim=deepest.dim,
             channels=encoder_channels[-1],
         )
 

@@ -22,7 +22,7 @@ class CrossAttentionTests(unittest.TestCase):
     def inputs(self):
         return torch.rand(2, 3, 17, 23), torch.ones(2, 1, 17, 23), torch.rand(2, 3, 9, 13)
 
-    def test_scales_and_levels_serialize_in_one_section(self):
+    def test_scales_are_shared_and_blocks_serialize_on_their_level(self):
         scales = [0.5, 1.0, 2.0]
         levels = [{"level": 2, "token_budget": 16}]
         nested = ModelSettings(cross_attention={"hatch_scales": scales, "levels": levels})
@@ -31,7 +31,8 @@ class CrossAttentionTests(unittest.TestCase):
         data = legacy.model_dump(mode="json")
         self.assertNotIn("hatch_scales", data)
         self.assertEqual(data["cross_attention"]["hatch_scales"], scales)
-        self.assertEqual(data["cross_attention"]["levels"][0]["token_budget"], 16)
+        self.assertEqual(data["cross_attention"], {"hatch_scales": scales})
+        self.assertEqual(data["levels"][2]["matching"]["cross_attention"]["token_budget"], 16)
         self.assertEqual(ModelSettings(cross_attention=[]), ModelSettings(cross_attention={"levels": []}))
         with self.assertRaisesRegex(ValidationError, "Conflicting"):
             ModelSettings(hatch_scales=[1.0], cross_attention=data["cross_attention"])
@@ -86,7 +87,7 @@ class CrossAttentionTests(unittest.TestCase):
         inputs = self.inputs()
         for enabled in (False, True):
             original = HatchFinder(self.config(enabled), device="cpu").eval()
-            config = original.config.model.model_dump(mode="json")
+            config = original.config.model.as_legacy_dict()
             if enabled:
                 # The previous checkpoint format stored scales beside the per-level list.
                 attention = config["cross_attention"]

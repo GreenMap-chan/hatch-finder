@@ -2,6 +2,7 @@ from .hatch_finder import HatchFinder
 from .logger import Logger
 
 from collections import Counter
+from collections.abc import Callable
 from fractions import Fraction
 import json
 import torch
@@ -77,7 +78,7 @@ class Train:
         if config.output.directory is None:
             raise ValueError("output_path must be specified for training")
 
-        if config.model.pixel_correlation.enabled and config.training.batch_size != 1:
+        if config.model.pixel_correlation.uses_maps and config.training.batch_size != 1:
             raise ValueError("Pixel correlation requires batch_size=1; use gradient accumulation")
         self.config = config
         self.start_epoch = 0
@@ -136,7 +137,7 @@ class Train:
         resume_overrides = resumable_settings & (config.training.model_fields_set | training_overrides.keys())
         output_specified = "directory" in config.output.model_fields_set or not isinstance(output_path, _Unset)
         dataset_specified = "dataset" in config.data.model_fields_set or not isinstance(dataset_path, _Unset)
-        device_specified = "device" in config.runtime.model_fields_set or not isinstance(device, _Unset)
+        runtime_overrides = config.runtime.model_dump(exclude_unset=True)
         window_overrides = config.data.search_mask_generation.model_dump(exclude_unset=True)
         size_overrides = config.data.model_dump(include={"imgsz", "rect"}, exclude_unset=True)
 
@@ -156,10 +157,8 @@ class Train:
                 "dataset": dataset_path,
             })
         if not isinstance(device, _Unset):
-            config.runtime = type(config.runtime).model_validate({
-                **config.runtime.model_dump(),
-                "device": device,
-            })
+            runtime_overrides["device"] = device
+            config.runtime = type(config.runtime).model_validate(runtime_overrides)
 
         checkpoint_path = config.training.checkpoint_path
         dataset_changed = False
@@ -171,7 +170,7 @@ class Train:
             if saved is None:
                 raise ValueError("Architecture transfer requires a .pt file with model configuration")
             config.model = ModelSettings.model_validate(merge_model_settings(
-                saved, config.model.model_dump(exclude_unset=True),
+                saved, config.model.transfer_overrides(),
             ))
             return config, False
         if checkpoint_path is not None:
@@ -229,8 +228,10 @@ class Train:
                     with (dataset / "valid" / "manifest.jsonl").open(encoding="utf-8") as manifest:
                         dataset_changed = any(not json.loads(row).get("search_mask") for row in manifest)
                 checkpoint_config.data.search_mask_generation = updated
-            if device_specified:
-                checkpoint_config.runtime.device = config.runtime.device
+            if runtime_overrides:
+                checkpoint_config.runtime = type(config.runtime).model_validate({
+                    **checkpoint_config.runtime.model_dump(exclude_unset=True), **runtime_overrides,
+                })
             checkpoint_config.training.checkpoint_path = checkpoint_path
             config = checkpoint_config
 
@@ -245,20 +246,20 @@ class Train:
             )
             weights_model_config = model_config_from_pt_data(weights)
             if weights_model_config is not None:
-                for field in ("transformers", "hatch_transformers"):
-                    saved_by_level = {
-                        settings.level: settings
-                        for settings in getattr(weights_model_config, field)
-                    }
-                    for settings in getattr(config.model, field):
-                        if "dropout" not in settings.model_fields_set:
+                pixel = config.model.pixel_correlation
+                if "compute_maps" in pixel.model_fields_set:
+                    weights_model_config.pixel_correlation.compute_maps = pixel.compute_maps
+                for index, stage in enumerate(config.model.levels):
+                    for branch in ("drawing", "hatch"):
+                        block = getattr(stage, branch).transformer
+                        if block is None or "dropout" not in block.model_fields_set:
                             continue
-                        if settings.level not in saved_by_level:
-                            raise ValueError(
-                                f"Cannot override {field} dropout at level {settings.level}: "
-                                "the loaded model has no transformer at this level"
-                            )
-                        saved_by_level[settings.level].dropout = settings.dropout
+                        saved = (getattr(weights_model_config.levels[index], branch).transformer
+                                 if index < len(weights_model_config.levels) else None)
+                        if saved is None:
+                            raise ValueError(f"Cannot override {branch} dropout at level {index}: "
+                                             "the loaded model has no transformer at this level")
+                        saved.dropout = block.dropout
                 config.model = weights_model_config
 
         return config, dataset_changed
@@ -563,7 +564,8 @@ class Train:
             )
             self.logger.log(f"Epoch {epoch + 1} search windows: {counts}")
 
-    def train(self):
+    def train(self, *, on_validation: Callable[[float, float | None], None] | None = None):
+        """Report epoch position and unrounded loss to on_validation, including skipped validations (None)."""
         epochs = self.config.training.epochs
         gradient_accum_steps = self.config.training.gradient_accumulation_steps
         patience = self.config.training.patience
@@ -571,6 +573,9 @@ class Train:
         warmup_epochs = self.config.training.warmup_epochs
         self.logger.log(f"Model size: {self.model.get_model_size() / 1_000_000:.2f}M")
         self.logger.log(f"BF16 autocast: {'enabled' if self.bf16_enabled else 'disabled'}")
+        cudnn_sdp = self.config.runtime.enable_cudnn_sdp
+        if cudnn_sdp is not None and self.model.device.type == "cuda":
+            self.logger.log(f"cuDNN SDPA: {'allowed' if cudnn_sdp else 'disabled'}")
 
         train_loader, valid_loader = self._create_loaders()
 
@@ -591,6 +596,9 @@ class Train:
         # Workers inherit this before the first training batch, also on resume.
         train_loader.dataset.window_start_epoch = self.start_epoch
         val_loss = self._validation_metric(valid_loader, "Initial metrics - ")
+        if on_validation:
+            fraction = self.resume_progress["batches_completed"] / batch_count if self.resume_progress else 0
+            on_validation(self.start_epoch + fraction, val_loss)
         best_metric = self._ensure_best_checkpoint(scheduler, best_metric, val_loss)
         if best_metric is None:
             patience_counter = 0
@@ -617,6 +625,8 @@ class Train:
             # An extra validation iterator consumes a CPU RNG draw for worker seeds.
             with torch.random.fork_rng(devices=[], enabled=intermediate):
                 val_loss = self._validation_metric(valid_loader, position)
+            if on_validation:
+                on_validation(epoch + completed_batches / batch_count, val_loss)
             if val_loss is None:
                 return
             if last_scored_epoch != epoch:

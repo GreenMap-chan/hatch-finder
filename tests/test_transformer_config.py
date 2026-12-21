@@ -80,7 +80,7 @@ class CheckpointCompatibilityTests(unittest.TestCase):
         return buffer
 
     def test_old_checkpoint_without_transformers_resumes(self):
-        config = self.model.config.model.model_dump(mode="json")
+        config = self.model.config.model.as_legacy_dict()
         del config["transformers"]
         del config["hatch_transformers"]
         with self.checkpoint_buffer(config) as buffer:
@@ -95,7 +95,7 @@ class CheckpointCompatibilityTests(unittest.TestCase):
 
     def test_different_architecture_is_still_rejected(self):
         config = self.model.config.model.model_dump(mode="json")
-        config["transformers"] = [{"level": 2}]
+        config["levels"][2]["drawing"]["transformer"] = {}
         with self.checkpoint_buffer(config) as buffer:
             with self.assertRaisesRegex(ValueError, "does not match"):
                 self.model.load_checkpoint(None, None, buffer)
